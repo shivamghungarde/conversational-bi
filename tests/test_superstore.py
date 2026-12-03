@@ -153,6 +153,26 @@ class QuestionTests(SuperstoreTestCase):
         self.assertEqual(count["rows"][0]["customers"],
                          self.sql("SELECT COUNT(DISTINCT customer_id) FROM orders WHERE order_date LIKE '2021%'"))
 
+    def test_plural_noun_in_a_list_of_measures_is_a_count(self):
+        res = self.ask("Orders and customers by region and segment in 2021")
+        self.assertEqual((res["query"]["metrics"], sorted(res["query"]["dimensions"])),
+                         (["orders", "customers"], ["region", "segment"]))
+        expected = {(r, s): (o, c) for r, s, o, c in self.raw.execute(
+            "SELECT region, segment, COUNT(DISTINCT order_id), COUNT(DISTINCT customer_id) FROM orders "
+            "WHERE order_date LIKE '2021%' GROUP BY 1, 2")}
+        self.assertEqual({(r["region"], r["segment"]): (r["orders"], r["customers"]) for r in res["rows"]}, expected)
+        self.assertEqual(res["totals"]["customers"],
+                         self.sql("SELECT COUNT(DISTINCT customer_id) FROM orders WHERE order_date LIKE '2021%'"))
+        for question, metrics, dims in [
+            ("Customers by region in 2021", ["customers"], ["region"]),
+            ("Sales, profit and customers by category", ["sales", "profit", "customers"], ["category"]),
+            ("Sales by region and customers", ["sales"], ["customer", "region"]),
+            ("Sales among customers in the West by segment", ["sales"], ["segment"]),
+        ]:
+            with self.subTest(question=question):
+                q = self.ask(question)["query"]
+                self.assertEqual((q["metrics"], sorted(q["dimensions"])), (metrics, sorted(dims)))
+
     def test_city_and_state_with_the_same_name_asks(self):
         res = self.ask("Sales in Washington in 2021")
         self.assertEqual(res["ambiguity"], "value")

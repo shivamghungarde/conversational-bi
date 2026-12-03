@@ -130,6 +130,7 @@
     },
     {
       "name": "customers",
+      "counts": "customer",
       "label": "Customer count",
       "sql": "COUNT(DISTINCT o.customer_id)",
       "format": "number",

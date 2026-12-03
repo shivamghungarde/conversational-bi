@@ -102,6 +102,7 @@ def _schema(model: SemanticModel) -> dict:
             "explain": {"type": "boolean"},
             "order_dir": {"type": "string", "enum": ["asc", "desc"]},
             "limit": nullable({"type": "integer"}),
+            "rank_dimension": nullable({"type": "string", "enum": dims}),
         },
         "required": ["answerable", "metrics", "dimensions", "filters", "time_range", "time_grain", "compare",
                      "explain"],
@@ -113,6 +114,7 @@ def _system(model: SemanticModel, dimension_values: dict) -> str:
         "Translate the business question into a JSON query over the semantic model below.",
         "Use only listed metric, dimension and value names. Ranges are [start, end) in YYYY-MM-DD,",
         "relative to the 'Today' line. Set explain=true for 'why'/'what drove' questions.",
+        "For 'top N <group> ... by <other groups>', set limit=N and rank_dimension to the ranked group.",
         "If the question can't be answered with this model, set answerable=false and give a short reason.",
         f"Model: {model.label}. Metrics:",
     ]

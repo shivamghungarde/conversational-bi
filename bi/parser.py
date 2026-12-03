@@ -195,6 +195,11 @@ def _phrase_regex(phrase: str) -> str:
     return r"(?<![\w-])" + re.escape(phrase) + r"(?![\w-])"
 
 
+# Words right before a breakdown noun that make it a grouping ("top 5 customers", "by customer", "among clients").
+GROUPING_BEFORE = r"\b(?:top|bottom|by|per|each|every|which|among(?:st)?|for|of|from)\s+(?:\d+\s+)?(?:the\s+|all\s+|our\s+)?$"
+LIST_JOIN = r"\s*(?:,|&|and|,\s*and)\s*"
+
+
 class RuleParser:
     def __init__(self, model: SemanticModel, dimension_values: dict):
         """`dimension_values` maps dimension name -> list of distinct values (for filter detection)."""
@@ -290,9 +295,11 @@ class RuleParser:
         limit, order_dir, wants_rank = None, "desc", False
         m = re.search(r"\b(top|bottom|best|worst|highest|lowest|largest|smallest|biggest)\s+(\d+|"
                       + "|".join(NUMBER_WORDS) + r")\b", text)
+        rank_hint = ""
         if m:
             limit = _num(m.group(2))
             order_dir = "asc" if m.group(1) in ("bottom", "worst", "lowest", "smallest") else "desc"
+            rank_hint = text[m.end():].lstrip()  # "top 5 clients by ..." ranks clients
             consume(m.group(0))
             score += 0.5
         elif re.search(r"\b(lowest|least|worst|bottom|smallest|weakest|fewest|underperform\w*)\b", text):
@@ -301,14 +308,44 @@ class RuleParser:
             wants_rank = True
 
         # 5. metrics (before values, so "how many consultants" is a metric)
-        metrics = []
+        metrics, taken, asked_at = [], [], {}
+        before = text  # longest terms match first; the answer should follow the order the question names them
         for term, name, rx in self.metric_terms:
             m = rx.search(text)
             if m:
+                spot = next((h for h in rx.finditer(before)
+                             if not any(h.start() < b and a < h.end() for a, b in taken)), None)
+                if spot:
+                    taken.append(spot.span())
                 if name not in metrics:
                     metrics.append(name)
+                    asked_at[name] = spot.start() if spot else len(before)
                 consume(m.group(0))
                 score += 1.5
+        # 5b. A plural breakdown noun can mean "how many": "orders and customers by region" counts customers,
+        # and so does "customers by region". "Top 5 customers", "sales by customer" and "among customers" don't.
+        for name, metric in self.model.metrics.items():
+            dim = metric.get("counts")
+            if not dim or name in metrics or clar.get("metric"):
+                continue
+            for _, d, rx in self.dimension_terms:
+                hit = d == dim and next((h for h in rx.finditer(before)
+                                         if not any(h.start() < b and a < h.end() for a, b in taken)), None)
+                if not hit or re.search(GROUPING_BEFORE, before[:hit.start()]):
+                    continue
+                listed = any(re.fullmatch(LIST_JOIN, before[b:hit.start()]) or re.fullmatch(LIST_JOIN, before[hit.end():a])
+                             for a, b in taken)
+                split = not metrics and any(rx2.match(re.sub(r"^\s*(?:by|per|across)\s+", "", before[hit.end():]))
+                                            and re.match(r"\s*(?:by|per|across)\s", before[hit.end():])
+                                            for _, d2, rx2 in self.dimension_terms if d2 != dim)
+                if listed or split:
+                    metrics.append(name)
+                    asked_at[name] = hit.start()
+                    taken.append(hit.span())
+                    consume(hit.group(0))
+                    score += 1.5
+                    break
+        metrics.sort(key=lambda n: asked_at[n])
         if not metrics and re.search(r"\bhow many\b", lowered) and "headcount" in self.model.metrics:
             if re.search(r"\b(consultants|people|employees|staff)\b", lowered):
                 metrics.append("headcount")
@@ -343,6 +380,17 @@ class RuleParser:
             if value not in f.values:
                 f.values.append(value)
 
+        # 6b. "among consultants in India": "among" introduces who is counted. Its noun becomes a breakdown only
+        # when nothing else is ("revenue among regions" still means by region).
+        population = set()
+        for am in list(re.finditer(r"\bamong(?:st)?\s+(?:the\s+|all\s+|our\s+)?", text))[::-1]:
+            after = text[am.end():]
+            for _, name, rx in self.dimension_terms:
+                if rx.match(after):
+                    population.add(name)
+                    break
+            text = text[:am.start()] + " " + after
+
         # 7. group-by dimensions
         dims = []
         for term, name, rx in self.dimension_terms:
@@ -352,6 +400,8 @@ class RuleParser:
                     dims.append(name)
                 consume(m.group(0))
                 score += 1
+        if population and set(dims) - population:
+            dims = [d for d in dims if d not in population]
         if clar.get("dimension"):
             dims = [clar["dimension"]]
 
@@ -413,6 +463,10 @@ class RuleParser:
                 ambiguities.append({"kind": "dimension", "term": None})
             if q.limit and q.dimensions:
                 q.order_by = q.metrics[0] if q.metrics else None
+            ranked = next((name for _, name, rx in self.dimension_terms if rank_hint and rx.match(rank_hint)), None)
+            if q.limit and ranked in q.dimensions and len(q.dimensions) > 1 and not q.time_grain:
+                q.rank_dimension = ranked
+                q.dimensions = [ranked] + [d for d in q.dimensions if d != ranked]
             if wants_rank and q.dimensions and not q.time_grain and q.metrics:
                 q.order_by, q.order_dir = q.metrics[0], order_dir
 

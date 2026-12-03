@@ -18,6 +18,9 @@ Current release scope: **local synthetic-data demo**. The implemented design is 
   synonyms. The NL layer never invents logic.
 - **Mark metrics additive or not.** Shares of total and summed totals only make sense for additive metrics
   (revenue yes, margin % no). The narrator already respects this flag.
+- **Link count metrics to what they count.** A distinct count such as customer count sets `"counts": "customer"`.
+  Then "orders and customers by region" and "customers by region" count customers, while "top 5 customers" and
+  "sales by customer" still break down by customer.
 - **Add synonyms from real usage.** Review privacy-safe metrics in `data/synthetic/query_log.jsonl`. Question text is off by default; collect curated mock questions separately with expected interpretations.
 - **When you outgrow JSON, adopt a standard.** dbt Semantic Layer (MetricFlow), Cube or LookML each give you
   metrics, joins, caching and access control. Keep `SemanticQuery` as the internal contract and write an adapter

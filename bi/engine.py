@@ -210,6 +210,7 @@ class Engine:
             "compare_range": result["compare_range"],
             "truncated": result.get("truncated", False),
             "comparison_policy": result.get("comparison_policy"),
+            **({"ranked": result["ranked"]} if result.get("ranked") else {}),
             "suggestions": narrate.suggestions(self.model, q),
             "freshness": freshness,
             "steps": steps + [{"title": "Wrote the answer", "detail": "Plain-English template filled from the result; "

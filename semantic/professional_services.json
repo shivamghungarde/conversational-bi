@@ -165,6 +165,7 @@
     },
     {
       "name": "headcount",
+      "counts": "consultant",
       "label": "Headcount",
       "sql": "COUNT(DISTINCT t.employee_id)",
       "format": "number",
