@@ -72,7 +72,8 @@ def describe(model: SemanticModel, q: SemanticQuery) -> list:
                       "label": "vs last year" if q.compare == "previous_year" else "vs previous period",
                       "value": q.compare})
     if q.limit:
-        chips.append({"kind": "limit", "label": f"{'Top' if q.order_dir == 'desc' else 'Bottom'} {q.limit}",
+        ranked = f" {model.dimensions[q.rank_dimension].get('plural', q.rank_dimension)}" if q.rank_dimension else ""
+        chips.append({"kind": "limit", "label": f"{'Top' if q.order_dir == 'desc' else 'Bottom'} {q.limit}{ranked}",
                       "value": q.limit})
     return chips
 
@@ -148,6 +149,9 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
             text += f" {series[-1]['period']} is still in progress at {fmt(series[-1][m], kind)} so far."
         return _capital(text)
 
+    if result.get("ranked"):
+        return _ranked_answer(model, q, result, scope, when)
+
     # Breakdown / ranking
     dim = q.dimensions[0]
     dlabel = model.dimensions[dim]["label"]
@@ -159,7 +163,9 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
                        if metric.get("additive") and total else "")
     label = lambda r: " / ".join(str(r[d]) for d in q.dimensions)
     lead_word = "is lowest" if q.order_dir == "asc" else "leads"
-    text = f"{label(top)} {lead_word} with {fmt(top[m], kind)} {mlabel.lower()}{share(top)}{scope}{when}."
+    amount = (f"a {mlabel.lower()} of {fmt(top[m], kind)}" if _is_count(metric) and not mlabel.endswith("s")
+              else f"{fmt(top[m], kind)} {mlabel.lower()}")  # "a headcount of 3", not "3 headcount"
+    text = f"{label(top)} {lead_word} with {amount}{share(top)}{scope}{when}."
     if len(ordered) > 1:
         second = ordered[1]
         text += f" Next is {label(second)} at {fmt(second[m], kind)}"
@@ -177,6 +183,8 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
                 text += f" Weakest: {label(worst)} ({metric_change(model, m, worst[f'{m}__change'])})."
         if totals.get(f"{m}__change") is not None:
             text += f" Overall {mlabel.lower()} is {metric_change(model, m, totals[f'{m}__change'])}."
+    elif not q.limit and (len(q.metrics) > 1 or len(q.dimensions) > 1) and totals:
+        text += _overall(model, q, rows, totals)
     elif total is not None and len(q.dimensions) == 1 and not q.limit:
         if metric.get("additive"):
             text += f" Across the {len(ordered)} displayed {plural}, the total is {fmt(total, kind)}."
@@ -186,6 +194,84 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
         covered = sum(r[m] for r in ordered)
         text += f" These {len(ordered)} account for {covered / total * 100:.0f}% of {mlabel.lower()}."
     return _capital(text)
+
+
+def _ranked_answer(model: SemanticModel, q: SemanticQuery, result: dict, scope: str, when: str) -> str:
+    """Top N of one group, each split by the others: name the ranked members, not row combinations."""
+    rk = result["ranked"]
+    rd, m = rk["dimension"], rk["metric"]
+    metric = model.metrics[m]
+    kind, mlabel = metric["format"], metric["label"].lower()
+    plural = model.dimensions[rd].get("plural", rd)
+    top = [r for r in rk["rows"] if r.get(m) is not None]
+    if not top:
+        return f"I couldn't find any data for {mlabel}{scope}{when}. Try a wider time range or fewer filters."
+    total = rk.get("total")
+    share = lambda v: f" ({v / total * 100:.0f}% of the total)" if metric.get("additive") and total else ""
+    word = "Bottom" if q.order_dir == "asc" else "Top"
+    text = (f"{word} {len(top)} {plural} by {mlabel}{scope}{when}: {top[0][rd]} "
+            f"{'is lowest' if q.order_dir == 'asc' else 'leads'} with {fmt(top[0][m], kind)}{share(top[0][m])}.")
+    if len(top) > 1:
+        rest = ", ".join(f"{r[rd]} ({fmt(r[m], kind)})" for r in top[1:])
+        text += f" Then {rest}."
+    others = [model.dimensions[d]["label"].lower() for d in q.dimensions if d != rd]
+    text += f" The table splits each by {_join(others)}."
+    if metric.get("additive") and total:
+        covered = sum(r[m] for r in top)
+        text += f" Together they account for {covered / total * 100:.0f}% of {mlabel}."
+    if q.compare:
+        text += _ranked_change(model, q, result, rd, m)
+    return _capital(text)
+
+
+def _ranked_change(model: SemanticModel, q: SemanticQuery, result: dict, rd: str, m: str) -> str:
+    """How the ranked members moved against the comparison period (same members, not last period's top N)."""
+    kind, mlabel = model.metrics[m]["format"], model.metrics[m]["label"].lower()
+    totals = result.get("totals") or {}
+    prev_label = "the same period last year" if q.compare == "previous_year" else "the previous period"
+    together = "together they're" if len(result["ranked"]["rows"]) > 1 else "it's"
+    if totals.get(f"{m}__change") is None:
+        return f" There's no {mlabel} in {prev_label} to compare against."
+    text = (f" Against {prev_label}, {together} {metric_change(model, m, totals[f'{m}__change'])} "
+            f"(from {fmt(totals.get(f'{m}__prev'), kind)}).")
+    if not model.metrics[m].get("additive"):
+        return text  # a ratio can't be added up per member from the split rows
+    now, before = {}, {}
+    for r in result["rows"]:
+        now[r[rd]] = now.get(r[rd], 0) + (r.get(m) or 0)
+        before[r[rd]] = before.get(r[rd], 0) + (r.get(f"{m}__prev") or 0)
+    moves = {k: now[k] / before[k] - 1 for k in now if before.get(k)}
+    if len(moves) > 1:
+        best, worst = max(moves, key=moves.get), min(moves, key=moves.get)
+        text += f" {best} moved most ({metric_change(model, m, moves[best])})"
+        text += f"; {worst} moved least ({metric_change(model, m, moves[worst])})." if worst != best else "."
+    new = [k for k in now if not before.get(k)]
+    if new:
+        text += f" {_join(new)} had no {mlabel} in {prev_label}."
+    return text
+
+
+def _overall(model: SemanticModel, q: SemanticQuery, rows: list, totals: dict) -> str:
+    """One line with every metric for the whole selection, so the totals aren't left to adding up rows."""
+    parts, notes = [], []
+    for x in q.metrics:
+        if totals.get(x) is None:
+            continue
+        metric = model.metrics[x]
+        verb = {"is": "are", "was": "were"}[_verb(q)] if metric["label"].endswith("s") else _verb(q)
+        parts.append(f"{metric['label'].lower()} {verb} {fmt(totals[x], metric['format'])}")
+        row_sum = sum(r.get(x) or 0 for r in rows)
+        if _is_count(metric) and row_sum > totals[x]:
+            notes.append(f" The rows add up to {fmt(row_sum, metric['format'])} because some appear in more than one "
+                         f"row; overall {metric['label'].lower()} counts each one once.")
+    if not parts:
+        return ""
+    return f" Overall, {_join(parts)}." + "".join(notes)
+
+
+def _is_count(metric: dict) -> bool:
+    """A distinct count: per-row values overlap, so they can't be added up."""
+    return "count(distinct" in metric.get("sql", "").lower()
 
 
 def suggestions(model: SemanticModel, q: SemanticQuery) -> list:

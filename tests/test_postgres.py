@@ -130,6 +130,18 @@ class SuperstorePostgresChecks(unittest.TestCase):
         self.assertTrue(res.get("ok"), f"{question}: {res.get('error')}")
         return res
 
+    def test_ranked_top_n_matches_sqlite(self):
+        question = "Top 3 sub-categories by profit among customers in the West by segment in 2021"
+        pg, lite = self.ask(self.engine, question), self.ask(self.lite, question)
+        self.assertEqual(pg["query"]["rank_dimension"], "sub_category")
+        self.assertEqual([r["sub_category"] for r in pg["ranked"]["rows"]],
+                         [r["sub_category"] for r in lite["ranked"]["rows"]])
+        self.assertEqual(len(pg["rows"]), len(lite["rows"]))
+        for a, b in zip(pg["rows"], lite["rows"]):
+            self.assertEqual((a["sub_category"], a["segment"]), (b["sub_category"], b["segment"]))
+            self.assertAlmostEqual(a["profit"], b["profit"], places=4)
+        self.assertEqual(pg["answer"], lite["answer"])
+
     def test_load_is_complete_and_not_repeated(self):
         con = self.source.con
         self.assertEqual(con.execute("SELECT COUNT(*), COUNT(DISTINCT order_id) FROM orders").fetchone(), (9994, 5009))

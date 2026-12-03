@@ -41,6 +41,7 @@ class QueryInput(Contract):
     order_dir: Literal["asc", "desc"] = "desc"
     limit: Optional[StrictInt] = None
     explain: bool = False
+    rank_dimension: Optional[StrictStr] = None
 
 
 class ClarifiedValue(Contract):

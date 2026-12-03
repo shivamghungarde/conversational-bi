@@ -52,6 +52,7 @@ class SemanticQuery:
     order_dir: str = "desc"
     limit: int | None = None
     explain: bool = False         # "why" questions: driver analysis instead of a plain result
+    rank_dimension: str | None = None  # with limit and several breakdowns: rank this group, then split each member
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -87,7 +88,7 @@ class SemanticQuery:
             if not isinstance(tr.get("label", ""), str):
                 raise QueryError("Period label must be text.")
             tr = TimeRange(**tr)
-        for key in ("time_grain", "compare", "order_by", "order_dir"):
+        for key in ("time_grain", "compare", "order_by", "order_dir", "rank_dimension"):
             if d.get(key) is not None and not isinstance(d[key], str):
                 raise QueryError(f"{key} must be text.")
         if "explain" in d and not isinstance(d["explain"], bool):
@@ -97,7 +98,7 @@ class SemanticQuery:
         return cls(metrics=names("metrics", 20), dimensions=names("dimensions", 8), filters=parsed,
                    time_range=tr, time_grain=d.get("time_grain"), compare=d.get("compare"),
                    order_by=d.get("order_by"), order_dir=d.get("order_dir") or "desc",
-                   limit=d.get("limit"), explain=d.get("explain", False))
+                   limit=d.get("limit"), explain=d.get("explain", False), rank_dimension=d.get("rank_dimension"))
 
 
 class Dialect:
@@ -165,6 +166,8 @@ class SemanticModel:
                 raise QueryError("Ratio references an unknown metric.")
             if any(j not in self.joins for j in m.get("joins", [])):
                 raise QueryError("Metric references an unknown join.")
+            if m.get("counts") and m["counts"] not in self.dimensions:
+                raise QueryError("Metric counts an unknown dimension.")
         if any(d.get("join") and d["join"] not in self.joins for d in self.dimensions.values()):
             raise QueryError("Dimension references an unknown join.")
 
@@ -238,6 +241,9 @@ class SemanticModel:
             q.order_by = None
         if q.limit is not None:
             q.limit = max(1, min(int(q.limit), MAX_LIMIT))
+        if q.rank_dimension is not None and (q.rank_dimension not in q.dimensions or not q.limit
+                                             or len(q.dimensions) < 2 or q.time_grain or q.explain):
+            q.rank_dimension = None  # e.g. a breakdown edit removed the ranked group: plain top-N again
         return q
 
     # ---- compilation ------------------------------------------------------
@@ -383,9 +389,41 @@ def change(model: SemanticModel, metric: str, cur: Any, prev: Any):
     return (cur - prev) / abs(prev)
 
 
+def _fetch(con, sql, params, columns) -> list:
+    return [dict(zip(columns, [float(v) if isinstance(v, Decimal) else v for v in r])) for r in con.execute(sql, params).fetchall()]
+
+
+def run_ranked(model: SemanticModel, con, q: SemanticQuery) -> dict:
+    """"Top 5 clients ... by grade": rank the clients first, then split only those clients by the other groups."""
+    rd = q.rank_dimension
+    metric = q.order_by if q.order_by in q.metrics else q.metrics[0]
+    top_q = SemanticQuery(metrics=[metric], dimensions=[rd], filters=copy.deepcopy(q.filters), time_range=q.time_range,
+                          order_by=metric, order_dir=q.order_dir, limit=q.limit)
+    tsql, tp, tcols = model.compile(top_q)
+    ranked = _fetch(con, tsql, tp, tcols)[:q.limit]
+    values = [r[rd] for r in ranked if r[rd] is not None]
+    inner = copy.deepcopy(q)
+    inner.rank_dimension, inner.order_by = None, metric
+    if values:
+        inner.limit = MAX_LIMIT
+        inner.filters = [f for f in inner.filters if not (f.dimension == rd and f.op == "in")] + [Filter(rd, "in", values)]
+    res = run(model, con, inner)
+    position = {v: i for i, v in enumerate(values)}
+    desc = q.order_dir != "asc"
+    res["rows"].sort(key=lambda r: (r[metric] is None, -(r[metric] or 0) if desc else (r[metric] or 0)))
+    res["rows"].sort(key=lambda r: position.get(r[rd], len(position)))
+    osql, op, ocols = model.compile(q, with_dimensions=False)  # the whole population, for "share of the total"
+    overall = _fetch(con, osql, op, ocols)[0]
+    res["sql"] = [{"sql": tsql, "params": tp}] + res["sql"] + [{"sql": osql, "params": op}]
+    res["ranked"] = {"dimension": rd, "metric": metric, "rows": ranked, "total": overall.get(metric)}
+    return res
+
+
 def run(model: SemanticModel, con, q: SemanticQuery) -> dict:
     """Execute bounded output with comparisons joined before the display limit."""
     q = model.validate(q)
+    if q.rank_dimension:
+        return run_ranked(model, con, q)
     sql, params, columns = model.compile(q)
     cap = q.limit or (MAX_LIMIT if q.time_grain else 100)
     grouped = bool(q.dimensions or q.time_grain)
