@@ -168,6 +168,11 @@ class SemanticModel:
                 raise QueryError("Metric references an unknown join.")
             if m.get("counts") and m["counts"] not in self.dimensions:
                 raise QueryError("Metric counts an unknown dimension.")
+        aliases = spec.get("column_aliases", {})
+        if not isinstance(aliases, dict) or any(
+                not re.fullmatch(r"\w+\.\w+", k) or not isinstance(v, list)
+                or not all(isinstance(c, str) and re.fullmatch(r"\w+", c) for c in v) for k, v in aliases.items()):
+            raise QueryError('column_aliases must map "table.column" to a list of column names.')
         if any(d.get("join") and d["join"] not in self.joins for d in self.dimensions.values()):
             raise QueryError("Dimension references an unknown join.")
 
@@ -269,6 +274,15 @@ class SemanticModel:
             add(j)
         return ordered
 
+    def from_clause(self, joins=()) -> str:
+        """FROM the base table plus the named joins and their prerequisites, in order."""
+        sql = f"FROM {self.spec['base_table']} {self.spec['base_alias']}"
+        for j in self._with_requirements(set(joins)):
+            spec = self.joins[j]
+            kind = "LEFT JOIN" if spec.get("type") == "left" else "JOIN"
+            sql += f"\n{kind} {spec['table']} {spec['alias']} ON {spec['on']}"
+        return sql
+
     def compile(self, q: SemanticQuery, time_range: TimeRange | None = None,
                 with_dimensions: bool = True, extra_metrics: tuple = (), apply_limit: bool = True) -> tuple:
         """Return (sql, params, columns). `time_range` overrides q.time_range (for comparisons)."""
@@ -308,11 +322,7 @@ class SemanticModel:
             where.append(f"{dim['sql']} {'NOT IN' if f.op == 'not_in' else 'IN'} ({marks})")
             params += [str(v) for v in f.values]
 
-        sql = f"SELECT {', '.join(select)}\nFROM {self.spec['base_table']} {self.spec['base_alias']}"
-        for j in self._with_requirements(joins):
-            spec = self.joins[j]
-            kind = "LEFT JOIN" if spec.get("type") == "left" else "JOIN"
-            sql += f"\n{kind} {spec['table']} {spec['alias']} ON {spec['on']}"
+        sql = f"SELECT {', '.join(select)}\n" + self.from_clause(joins)
         if where:
             sql += "\nWHERE " + "\n  AND ".join(where)
         if group:

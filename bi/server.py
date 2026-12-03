@@ -172,6 +172,14 @@ def create_app(settings: Optional[Settings] = None, registry: Optional[Registry]
     def model(request: Request, dataset: Optional[str] = None):
         return request.app.state.registry.get(dataset).catalog()
 
+    @app.get("/api/model/health")
+    @use_case
+    def model_health(request: Request, dataset: Optional[str] = None, refresh: bool = False):
+        engine = request.app.state.registry.get(dataset)
+        if refresh:
+            engine.check_health()
+        return dict(engine.health_summary(), dataset=engine.id, label=engine.model.label)
+
     @app.get("/api/samples")
     @use_case
     def samples(request: Request, dataset: Optional[str] = None):

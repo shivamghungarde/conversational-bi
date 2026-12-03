@@ -201,6 +201,18 @@ function refreshedAt(iso, withSeconds) {
 }
 const typeBadge = (word) => h("span", { class: "type-badge" }, word);
 
+// The model health check: does the semantic model still match the database behind this source?
+function healthNote(d) {
+  const hl = d && d.health;
+  if (!hl || (!hl.errors && !hl.warnings)) return null;
+  const findings = hl.findings || [];
+  if (hl.errors) {
+    return { level: "error", items: findings.filter((f) => f.level === "error").map((f) => f.message),
+      text: `Needs review: ${hl.errors} definition${hl.errors === 1 ? " no longer matches" : "s no longer match"} the database` };
+  }
+  return { level: "warning", text: "The database changed since the last check", items: findings.map((f) => f.message) };
+}
+
 // The header button mirrors the source chosen in the question bar, followed by its last refresh time.
 function renderSources() {
   const btn = $("#sources-btn");
@@ -208,18 +220,29 @@ function renderSources() {
   const pool = chosen ? [chosen] : state.datasets;
   const latest = pool.map((d) => d.freshness && d.freshness.latest_update).filter(Boolean).sort().pop();
   btn.classList.toggle("is-live", pool.some((d) => d.live));
+  const review = pool.map(healthNote).filter((n) => n && n.level === "error");
+  btn.classList.toggle("needs-review", review.length > 0);
   $("#sources-text").replaceChildren(
     chosen ? chosen.label : "All sources",
     ...(chosen ? [typeBadge(chosen.type)] : []),
     ...(latest ? [h("span", { class: "refreshed" }, refreshedAt(latest))] : []));
-  btn.title = latest ? `Last refreshed ${new Date(String(latest).replace(" ", "T")).toLocaleString()}` : "";
+  btn.title = (latest ? `Last refreshed ${new Date(String(latest).replace(" ", "T")).toLocaleString()}` : "")
+    + (review.length ? `${latest ? " · " : ""}${review[0].text}` : "");
   $("#sources-list").replaceChildren(...state.datasets.map((d) => {
     const f = d.freshness || {};
     return h("div", { class: "source-card", style: `--c:${colorOf(d.id)}` },
       h("div", { class: "name" }, d.label, typeBadge(d.type)),
       h("div", { class: `status ${d.live ? "live" : ""}` },
-        f.latest_update ? `Refreshed ${refreshedAt(f.latest_update)}` : (d.live ? "Live" : "")));
+        f.latest_update ? `Refreshed ${refreshedAt(f.latest_update)}` : (d.live ? "Live" : "")),
+      ...healthBlock(healthNote(d)));
   }));
+}
+function healthBlock(note) {
+  if (!note) return [];
+  const shown = note.items.slice(0, 4);
+  return [h("div", { class: `health ${note.level}` }, note.text,
+    h("ul", {}, ...shown.map((m) => h("li", {}, m)),
+      ...(note.items.length > shown.length ? [h("li", {}, `…and ${note.items.length - shown.length} more`)] : [])))];
 }
 $("#sources-btn").addEventListener("click", async () => { await pollFreshness(true); $("#sources").showModal(); });
 

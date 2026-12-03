@@ -17,7 +17,7 @@ const document = {
 let code = fs.readFileSync(require('node:path').join(__dirname, '../web/app.js'), 'utf8');
 code = code.slice(0, code.lastIndexOf('\nboot().catch'));
 code += `
-globalThis.apiUnderTest = { state, drill, csvCell, yRange, barChart, lineChart, fmt, memberColor };
+globalThis.apiUnderTest = { state, drill, csvCell, yRange, barChart, lineChart, fmt, memberColor, healthNote };
 globalThis.captureFollowUps = () => { followUp = (label, query, dataset) => { globalThis.lastFollowUp = {query, dataset}; }; };
 `;
 const ctx = { document, console, setInterval(){}, setTimeout(){}, clearInterval(){}, clearTimeout(){}, window:{} };
@@ -43,4 +43,8 @@ assert(chart.children.filter(n=>n.tag==='path').some(n=>/h-/.test(n.attrs.d)));c
 const line=t.lineChart({rows:[{period:'2026-01',revenue:10},{period:'2026-02',revenue:null},{period:'2026-03',revenue:20}]},'revenue',modelA);
 const path=line.children.find(n=>n.tag==='path');assert.equal((path.attrs.d.match(/M/g)||[]).length,2);cases++;
 assert.equal(t.memberColor('region','India',modelA),'#4453b5');cases++;
+assert.equal(t.healthNote({health:{ok:true,errors:0,warnings:0,findings:[]}}),null);cases++;
+const broken=t.healthNote({health:{ok:false,errors:1,warnings:1,findings:[{level:'error',message:"Dimension 'industry' no longer runs"},{level:'warning',message:'x'}]}});
+assert.equal(broken.level,'error');assert.match(broken.text,/1 definition no longer matches/);assert.deepEqual([...broken.items],["Dimension 'industry' no longer runs"]);cases++;
+assert.equal(t.healthNote({health:{ok:true,errors:0,warnings:1,findings:[{level:'warning',message:'new column'}]}}).level,'warning');cases++;
 console.log('Frontend QC: '+cases+' behaviour checks passed.');

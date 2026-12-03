@@ -2,6 +2,8 @@
 (BI_TEST_POSTGRES_URL); locally it starts a private embedded server when `pgserver` is installed.
 """
 import datetime as dt
+import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -15,6 +17,8 @@ from bi.config import ROOT
 from bi.engine import Engine
 from bi.semantic import SemanticModel, SemanticQuery, TimeRange
 from bi.sources import PostgresSource
+
+logging.getLogger("bi.health").addHandler(logging.NullHandler())  # drift tests log on purpose
 
 _server = None
 
@@ -129,6 +133,51 @@ class SuperstorePostgresChecks(unittest.TestCase):
         res = engine.ask(question, today=dt.date(2026, 11, 7), **kw)
         self.assertTrue(res.get("ok"), f"{question}: {res.get('error')}")
         return res
+
+    def test_model_health_on_postgres(self):
+        self.assertTrue(self.engine.health["ok"], self.engine.health["findings"])
+        self.assertIn("returns", self.engine.health["schema"])
+        spec = json.loads((ROOT / "semantic" / "superstore.json").read_text())
+        spec["metrics"].insert(0, {"name": "bogus", "label": "Bogus", "sql": "SUM(o.no_such_column)",
+                                   "format": "number", "additive": True})
+        broken = Engine("pg_broken", SemanticModel(spec, self.source.dialect), self.source)
+        # One failing probe must not abort the session: every later definition is still checked and passes.
+        self.assertEqual(set(broken.health["broken"]["metrics"]), {"bogus"})
+        self.assertEqual(broken.health["errors"], 1)
+        self.assertIn("Bogus can't be answered", self.ask_raw(broken, "Bogus by region")["error"])
+        self.assertTrue(self.ask(broken, "Sales by region in 2021")["ok"])
+
+    def test_drift_while_running_on_postgres(self):
+        import psycopg
+        e = Engine("pg_drift", SemanticModel.load(ROOT / "semantic" / "superstore.json", self.source.dialect), self.source,
+                   self.tmp / "pg_drift" / "query_log.jsonl")  # a data folder, so a baseline is kept
+        self.assertTrue(self.ask(e, "Sales by ship mode in 2021")["ok"])
+        with psycopg.connect(self.url, autocommit=True) as admin:
+            admin.execute(f"CREATE TABLE {self.schema}_seg AS SELECT row_id, segment FROM {self.schema}.orders")
+            admin.execute(f"ALTER TABLE {self.schema}.orders RENAME COLUMN ship_mode TO shipping_mode")
+            try:
+                before = self.ask(self.lite, "Sales by ship mode in 2021")
+                res = self.ask(e, "Sales by ship mode in 2021")  # fails, re-checks, follows the rename, retries
+                self.assertIn("Read orders.shipping_mode in place of orders.ship_mode", " ".join(res["notes"]))
+                self.assertEqual({r["ship_mode"]: round(r["sales"], 2) for r in res["rows"]},
+                                 {r["ship_mode"]: round(r["sales"], 2) for r in before["rows"]})
+                admin.execute(f"ALTER TABLE {self.schema}.orders DROP COLUMN segment")
+                gone = self.ask_raw(e, "Sales by segment and region in 2021")  # can't be followed: left out
+                self.assertEqual(gone["partial"], {"left_out": ["segment"]}, gone)
+                self.assertTrue(self.ask(e, "Sales by region in 2021")["ok"])
+            finally:
+                admin.execute(f"ALTER TABLE {self.schema}.orders ADD COLUMN IF NOT EXISTS segment TEXT")
+                admin.execute(f"UPDATE {self.schema}.orders o SET segment = s.segment FROM "
+                              f"(SELECT row_id, segment FROM {self.schema}_seg) s WHERE o.row_id = s.row_id")
+                admin.execute(f"ALTER TABLE {self.schema}.orders RENAME COLUMN shipping_mode TO ship_mode")
+            admin.execute(f"DROP TABLE {self.schema}_seg")
+        self.source.close()
+        report = e.check_health(accept=True)
+        self.assertTrue(report["ok"], report["findings"])
+        self.assertEqual(e.renames, {})  # the original names are back
+
+    def ask_raw(self, engine, question):
+        return engine.ask(question, today=dt.date(2026, 11, 7))
 
     def test_ranked_top_n_matches_sqlite(self):
         question = "Top 3 sub-categories by profit among customers in the West by segment in 2021"

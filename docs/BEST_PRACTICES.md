@@ -21,6 +21,12 @@ Current release scope: **local synthetic-data demo**. The implemented design is 
 - **Link count metrics to what they count.** A distinct count such as customer count sets `"counts": "customer"`.
   Then "orders and customers by region" and "customers by region" count customers, while "top 5 customers" and
   "sales by customer" still break down by customer.
+- **Check the model against the database, not just the code.** `python -m bi.health` (also run at startup)
+  catches renamed columns, lookup keys that stopped being unique (silent double-counting) and schema changes.
+  Run it nightly against each real source and before every model change ships.
+- **Give the agent a stable contract.** Point it at views the database team owns (e.g. `bi.timesheets`), so renames
+  are absorbed in the view. For planned renames, list the new name in `column_aliases` before the change ships.
+  The agent can follow an unplanned rename it recognises, but a view or a declared alias never has to guess.
 - **Add synonyms from real usage.** Review privacy-safe metrics in `data/synthetic/query_log.jsonl`. Question text is off by default; collect curated mock questions separately with expected interpretations.
 - **When you outgrow JSON, adopt a standard.** dbt Semantic Layer (MetricFlow), Cube or LookML each give you
   metrics, joins, caching and access control. Keep `SemanticQuery` as the internal contract and write an adapter

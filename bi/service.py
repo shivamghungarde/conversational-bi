@@ -18,6 +18,7 @@ class BIService:
 
     def query(self, body: dict) -> dict:
         engine = self.registry.get(body.get("dataset"))
+        engine.maybe_check_health()
         result = engine.query(body["query"])
         result["dataset"] = dict(router.info(engine), routed=False)
         result["steps"] = [source_step(engine, False)] + result.get("steps", [])
