@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import logging
 import threading
 import time
@@ -398,6 +399,7 @@ class Engine:
         if followed:
             _step(steps, "Followed a renamed column", " ".join(followed))
         coverage = freshness.get("coverage") or {}
+        period = self._period(q.time_range, today)
         empty = all(r.get(m) is None for r in result["rows"] for m in q.metrics)  # also "one row of blanks"
         if empty and coverage.get("from"):
             answer += f" The data covers {coverage['from']} to {coverage['to']}."
@@ -418,11 +420,12 @@ class Engine:
             "suggestions": narrate.suggestions(self.model, q),
             "freshness": freshness,
             "definitions": self._definitions(),
+            **({"period": period} if period else {}),
             "steps": steps + [{"title": "Wrote the answer", "detail": "Plain-English template filled from the result; "
                                                                       "no language model"}],
             **({"partial": {"left_out": [d for d, _ in dropped]}} if dropped else {}),
             "notes": followed + (["Only the first groups are displayed; totals include all matching data."] if result.get("truncated") else [])
-                     + self._definition_notes(),
+                     + self._period_notes(period) + self._definition_notes(),
             "elapsed_ms": _ms(started),
         }
 
@@ -449,6 +452,9 @@ class Engine:
             "kind": "explain", "label": f"Why: {res['current']['range']['label'] or 'this period'} vs "
                                         f"{res['previous']['range']['label']}", "value": True}]
         dims = [{"name": r["dimension"], "label": r["label"]} for r in res["ranking"]]
+        period = self._period(res["current"]["range"], today)
+        if period:
+            res["period"] = period
         res.update(
             ok=True,
             query=q.to_dict(),
@@ -465,7 +471,7 @@ class Engine:
             notes=self._rename_notes(q) + (
                 [f"Left out {narrate._join(sorted(self.model.dimensions[d]['label'].lower() for d in self.model.dimensions if d not in self._working_model().dimensions))}"
                  ": no longer matches the database"] if self._working_model() is not self.model else [])
-            + self._definition_notes(),
+            + self._period_notes(period) + self._definition_notes(),
             elapsed_ms=_ms(started),
         )
         split = "rate and mix" if res.get("decomposition") == "rate_mix" else "contribution"
@@ -667,6 +673,7 @@ class Engine:
                                                      for r in rows if r[c] is not None)
                     and any(r[c] is not None for r in rows) else "text", "format": "raw"}
                    for c in result["columns"]]
+        period = self._draft_period(checked, today)
         answer = (f"The governed definitions don't cover this, so the on-prem model wrote a query. "
                   f"It returned {_plural(len(rows), 'row')}. Check it before relying on it.")
         out = {
@@ -674,7 +681,9 @@ class Engine:
             "answer": answer, "note": note, "columns": columns, "rows": rows, "truncated": result["truncated"],
             "sql": [{"sql": checked, "params": []}], "engine": "local-llm-sql", "model": self.llm.model_name,
             "freshness": self.freshness(),
-            "notes": ([f"Showing the first {sqlguard.MAX_ROWS} rows."] if result["truncated"] else []) + [
+            **({"period": period} if period else {}),
+            "notes": ([f"Showing the first {sqlguard.MAX_ROWS} rows."] if result["truncated"] else [])
+                     + self._period_notes(period) + [
                 "The read-only snapshot, table list, time limit and row cap bound what this query could touch; "
                 "they don't show that it measures what you asked."],
             "steps": steps + [{"title": "Wrote the answer", "detail": "Row count only; the model's own description "
@@ -701,6 +710,36 @@ class Engine:
         for m in self.model.metrics.values():
             lines.append(f"- {m['label']} = {m['sql']}")
         return "\n".join(lines)
+
+    def _period(self, tr: dict | TimeRange | None, today: dt.date) -> dict | None:
+        """Whether an answer includes the open month (governance.period_close = "month"), whose figures can still
+        change as late timesheets and corrections arrive. None when the model has no close rule."""
+        if self.base_model.period_close != "month":
+            return None
+        open_from = today.replace(day=1)
+        end = (tr.get("end") if isinstance(tr, dict) else getattr(tr, "end", None)) if tr else None
+        includes_open = end is None or str(end)[:10] > open_from.isoformat()
+        return {"close": "month", "open_from": open_from.isoformat(), "open_label": f"{open_from:%B %Y}",
+                "includes_open": includes_open}
+
+    def _draft_period(self, sql: str, today: dt.date) -> dict | None:
+        """A drafted query has no structured period, so read the upper bounds of its date literals. It stays in closed
+        months only if it has an upper bound and every one ends before the open month (< 'YYYY-MM-01' counts as
+        before). No date, or no upper bound (>= '2026-11-01' alone runs on to today): it may include the open month."""
+        period = self._period(None, today)
+        if period:
+            start = period["open_from"]
+            bounds = re.findall(r"(<=|<|>=|>|=|\bBETWEEN|\bAND)?\s*'(\d{4}-\d{2}-\d{2})", sql, re.I)
+            upper = [(op.upper(), d) for op, d in bounds if op.upper() in ("<", "<=", "=", "AND")]
+            period["includes_open"] = not upper or any(d > start or (d == start and op != "<") for op, d in upper)
+        return period
+
+    @staticmethod
+    def _period_notes(period: dict | None) -> list:
+        if not period or not period["includes_open"]:
+            return []
+        return [f"Includes {period['open_label']}, which is still open: late timesheets and corrections can change "
+                "these figures. Earlier months are closed."]
 
     def _definitions(self) -> dict:
         """Which definitions produced the numbers: the reviewed model as written, not any renamed columns read."""

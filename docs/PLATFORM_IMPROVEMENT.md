@@ -569,3 +569,27 @@ Unverified.
 - the bounded schema and minimal readings
 
 `tests/test_ui.cjs` covers draft precision. Full suite: `Ran 241 tests`, `OK`; UI checks 26, ruff passes.
+
+### Follow-up: closed months stay put (4 December 2026)
+
+**Cause of the drift.** The same question gave 27 people, then 25 later that day. The demo's live feed was the cause:
+
+- once its late timesheets ran out, it moved half an hour to billable on two random rows from the last 7 days every 8 s, with no limit;
+- the last 7 days reach back into a month that had already ended (November);
+- the edits only ever added billable hours, so November utilization kept rising.
+
+Neither the query nor the model was at fault.
+
+**Change.** Owner decision: make closed months stable and label the open one.
+
+- `governance.period_close: "month"` (Delivery model): months before the current one are closed.
+- `bi/data.py`: late timesheets are generated and fed only for the open month. Corrections touch only the open month and stop after 200 per run (`MAX_CORRECTIONS`).
+- `bi/engine.py`: results and why-answers whose period reaches the open month carry `period` and a note ("Includes December 2026, which is still open …"). For drafted queries the upper date bounds in the SQL are read. With no date bound or no upper bound, the note is added.
+- The Superstore model has no close rule and isn't labelled.
+
+**Evidence.**
+- `tests/test_period_close.py` has 9 tests. The closed-month test fails when the open-month condition is removed.
+- Manual check in the running app with the feed on: after the demo database was rebuilt, 290 feed updates left November identical row for row (27 people below 70%), while December moved. The drafted answer also returned 27 and was not labelled open.
+- Full suite: `Ran 250 tests`, `OK`; UI checks 26, ruff passes.
+
+**Not done:** an adjustments log for corrections to closed months, and a data version recorded with each answer and export. A real system would also need an agreed close date (a few working days after month end) rather than the first day of the next month.

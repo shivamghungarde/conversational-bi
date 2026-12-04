@@ -35,6 +35,9 @@ STATUSES = ("draft", "demo", "approved")
 AGGREGATIONS = ("sum", "ratio", "distinct_count", "average")
 NULL_RULES = ("ignored",)  # SQL aggregates skip NULLs; a zero denominator gives NULL (shown as "–"), never 0
 CALENDAR = {"system": "gregorian", "week": "iso", "fiscal_year_start_month": 1}  # what the compiler implements
+# "month": months before the current one are closed and final; the current month is open, so late timesheets and
+# corrections can still change figures that include it. Left out: no close rule, nothing is labelled.
+PERIOD_CLOSE = (None, "month")
 CARDINALITIES = ("many_to_one", "many")
 _AGGREGATION_SQL = {"sum": r"^SUM\(", "distinct_count": r"^COUNT\(DISTINCT ", "average": r"^AVG\(",
                     "ratio": r"NULLIF\("}
@@ -51,6 +54,8 @@ def contract_problems(spec: dict) -> list:
         problems.append("governance.owner is required (null means unassigned)")
     if g.get("calendar") != CALENDAR:
         problems.append(f"governance.calendar must be {json.dumps(CALENDAR)}, the only calendar the compiler implements")
+    if g.get("period_close") not in PERIOD_CLOSE:
+        problems.append("governance.period_close must be \"month\" or left out")
     if g.get("status") == "approved" and not (g.get("owner") and g.get("approved_by") and g.get("approved_at")):
         problems.append("an approved model needs owner, approved_by and approved_at")
     if spec.get("time_dimension") and not spec["time_dimension"].get("freshness_sql"):
@@ -262,6 +267,7 @@ class SemanticModel:
         self.version = f"{governance.get('version') or 'unversioned'}+{self.definitions}"
         # Definitions edited since the version was reviewed: answers still run, but the change needs review.
         self.review_pending = status != "draft" and governance.get("reviewed_definitions") != self.definitions
+        self.period_close = governance.get("period_close") if governance.get("period_close") in PERIOD_CLOSE else None
 
     @classmethod
     def load(cls, path: Path, dialect: Dialect | None = None) -> "SemanticModel":
