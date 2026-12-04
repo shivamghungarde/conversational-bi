@@ -259,20 +259,57 @@ class RunningDriftTests(HealthTestCase):
         partial = e.ask("Revenue by industry last quarter", today=TODAY)
         self.assertEqual(partial["partial"], {"left_out": ["industry"]})
 
-    def test_periodic_recheck_notices_drift_and_recovery(self):
+    def test_a_write_to_the_database_is_noticed_at_once_and_so_is_recovery(self):
         e = self.engine()
+        reg = Registry(Settings(data_dir=self.dir, demo=False, live=False))
+        reg.add(e)
+        self.alter("ALTER TABLE employees DROP COLUMN practice")
+        self.assertFalse(reg.listing()[0]["health"]["ok"])  # no waiting for the interval
+        self.alter("ALTER TABLE employees ADD COLUMN practice TEXT", "UPDATE employees SET practice = 'Cloud'")
+        with self.assertLogs("bi.health", "WARNING") as logged:
+            self.assertTrue(reg.listing()[0]["health"]["ok"])
+        self.assertTrue(any("matches the database again" in line for line in logged.output))
+        self.assertTrue(e.ask("Utilization by practice last month", today=TODAY)["ok"])
+
+    def test_without_a_change_signal_the_interval_still_applies(self):
+        e = self.engine()
+        e.source.version = lambda: 0  # as PostgreSQL: no cheap way to see a write
+        e.check_health()
         reg = Registry(Settings(data_dir=self.dir, demo=False, live=False))
         reg.add(e)
         self.alter("ALTER TABLE employees DROP COLUMN practice")
         self.assertTrue(reg.listing()[0]["health"]["ok"])  # not due yet
         e._health_at -= 10_000  # the interval passed
         self.assertFalse(reg.listing()[0]["health"]["ok"])
-        self.alter("ALTER TABLE employees ADD COLUMN practice TEXT", "UPDATE employees SET practice = 'Cloud'")
-        e._health_at -= 10_000
-        with self.assertLogs("bi.health", "WARNING") as logged:
-            self.assertTrue(reg.listing()[0]["health"]["ok"])
-        self.assertTrue(any("matches the database again" in line for line in logged.output))
-        self.assertTrue(e.ask("Utilization by practice last month", today=TODAY)["ok"])
+
+    def test_wrong_numbers_without_an_error_are_caught_before_the_next_answer(self):
+        e = self.engine()
+        q = {"metrics": ["revenue"], "dimensions": ["industry"]}
+        self.assertTrue(e.query(q)["ok"])
+        e.source.close()
+        self.alter("UPDATE timesheets SET revenue = '$' || revenue")  # SQLite would add these up as 0
+        e.maybe_check_health()
+        res = e.query(q)
+        self.assertFalse(res["ok"])
+        self.assertNotIn("rows", res)
+        self.assertIn("holds text", res["error"])
+
+    def test_a_repeated_lookup_key_is_caught_before_the_next_answer(self):
+        e = self.engine()
+        self.alter("CREATE TABLE c2 AS SELECT * FROM clients", "INSERT INTO c2 SELECT * FROM clients WHERE client_id = 1",
+                   "DROP TABLE clients", "ALTER TABLE c2 RENAME TO clients")
+        e.maybe_check_health()
+        res = e.query({"metrics": ["revenue"], "dimensions": ["industry"]})
+        self.assertEqual(res.get("partial"), {"left_out": ["industry"]})  # not a doubled total
+
+    def test_an_empty_base_table_is_unhealthy_and_says_so(self):
+        e = self.engine()
+        self.alter("DELETE FROM timesheets")
+        e.maybe_check_health()
+        self.assertEqual(e.health_summary()["status"], "unhealthy")
+        self.assertTrue(any("is empty" in f["message"] for f in e.health["findings"]))
+        res = e.query({"metrics": ["revenue"]})
+        self.assertIn("no data at all", res["answer"])
 
     def test_file_source_change_triggers_recheck(self):
         e = self.engine()

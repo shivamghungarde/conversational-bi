@@ -121,6 +121,18 @@ class SQLiteSource(Source):
     def connect(self):
         return _readonly_sqlite(self.path)
 
+    def version(self):
+        """Changes with every committed write, by this app or any other: the database file and its write-ahead
+        log. A stat each, so cheap enough to look at before every answer."""
+        stamps = []
+        for p in (self.path, Path(str(self.path) + "-wal")):
+            try:
+                st = p.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except FileNotFoundError:
+                stamps.append(None)
+        return tuple(stamps)
+
     def describe(self) -> str:
         return f"SQLite database {self.path.name}"
 

@@ -118,6 +118,10 @@ class Engine:
         """Does the model still match the database? Also the baseline for spotting schema changes.
         Never raises: a check that can't run is itself reported."""
         with self._health_lock:
+            try:  # taken first: a write during the check is then noticed next time, not missed
+                version = self.source.version()
+            except Exception:
+                version = None
             path = self._snapshot_path()
             active, renames = self.model, self.renames
             try:
@@ -139,14 +143,13 @@ class Engine:
                 log.warning("%s: the semantic model matches the database again", self.id)
             self.health = report
             self._health_at = time.monotonic()
-            try:
-                self._health_version = self.source.version()
-            except Exception:
-                self._health_version = None
+            self._health_version = version
             return report
 
     def maybe_check_health(self) -> None:
-        """Re-check when the data file changed or the interval passed, so drift is caught while running."""
+        """Re-check when the data changed or the interval passed, so drift is caught while running. SQLite and
+        file sources report every write, so a change that gives wrong numbers without an error (text in a summed
+        column, a repeated lookup key) is caught before the next answer; PostgreSQL relies on the interval."""
         try:
             changed = self.source.version() != self._health_version
         except Exception:
@@ -404,6 +407,8 @@ class Engine:
         empty = all(r.get(m) is None for r in result["rows"] for m in q.metrics)  # also "one row of blanks"
         if empty and coverage.get("from"):
             answer += f" The data covers {coverage['from']} to {coverage['to']}."
+        elif empty and self.model.time:
+            answer += " The source has no data at all right now, so this is not a real zero."
         return {
             "ok": True,
             "type": "result",

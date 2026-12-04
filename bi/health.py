@@ -6,6 +6,7 @@ All checks are read-only:
      multiplies rows and silently inflates totals. A join declared "cardinality": "many" is skipped.
   3. Columns added up by SUM/AVG still hold numbers. SQLite (and CSV/Excel caches) would otherwise add
      up text as 0 without an error. PostgreSQL refuses such SQL, so step 1 already catches it there.
+  0. The base table can be read and has at least one row (an emptied table is unhealthy, not "no results").
   4. Each table's columns are compared with the last accepted snapshot, so renamed, dropped or
      retyped columns show up as "the model needs review" before someone asks a question.
      New columns are reported once and accepted; removed or retyped ones repeat until accepted with
@@ -17,8 +18,9 @@ when an earlier check learned it, or when exactly one new column in the same tab
 holds the same values (compared as hashes of sampled values, never the values themselves). Every answer
 that relies on a rename says so, until the model is updated.
 
-The engine re-runs the check every BI_HEALTH_INTERVAL seconds (default 300), whenever a file source
-changes, and straight after the database refuses a governed query.
+The engine re-runs the check before the next answer whenever a SQLite database or file source has been written
+to (about 15 ms on the demo), every BI_HEALTH_INTERVAL seconds (default 300; PostgreSQL relies on this), and
+straight after the database refuses a governed query.
 
 Runs when each source connects, from GET /api/model/health, and from the command line
 (exit code 1 when anything is broken), e.g. nightly or in CI:
@@ -115,6 +117,15 @@ def check(model, source, previous: dict | None = None, renamed: dict | None = No
         broken["metrics"] = {name: reason for name in model.metrics}
         return {"ok": False, "status": UNHEALTHY, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 "errors": 1, "warnings": 0, "findings": findings, "broken": broken, "schema": {}, "fingerprints": {}}
+
+    # 0b. An empty base table answers every question with blanks that look like real results: say so instead.
+    try:
+        if not _run(con, f"SELECT 1 {model.from_clause()} LIMIT 1"):
+            findings.append({"level": ERROR, "kind": "source", "item": base,
+                             "message": f"The base table {base} is empty, so there is no data to answer from. "
+                                        "Check the load that fills it."})
+    except Exception:
+        pass  # a read problem shows up in the probes below
 
     # 1. Every definition still runs.
     for name in model.joins:

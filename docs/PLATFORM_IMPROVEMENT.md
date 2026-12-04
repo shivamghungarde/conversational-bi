@@ -636,3 +636,33 @@ all the data."
   last month's 5 directors (Rohan Nguyen at 40.3% first). "Same, but all time" kept the 5. The "why" that followed
   asked which periods to compare.
 - **Tests:** 7 more. Full suite: `Ran 264 tests`, `OK`.
+
+### Follow-up: database changes (4 December 2026)
+
+I changed copies of the demo database nine ways underneath a running engine and asked the same four questions before
+and after each change.
+
+**Handled before this change:**
+- **New rows** and **renamed values:** shown on the next answer.
+- **Renamed column:** followed, with a note.
+- **Dropped column or table:** that breakdown is left out and said so, and the source is marked unhealthy.
+- **New column:** reported once.
+
+**Two gaps, now fixed:**
+
+1. **Changes that give wrong numbers without an error weren't noticed for up to 5 minutes.**
+   - With `timesheets.revenue` stored as text, every revenue answer read $0.00. With one client repeated in `clients`, Banking revenue doubled. Health still read *healthy* in both cases.
+   - The health check catches both, but for SQLite it only ran on the 300-second interval or after a failed query, because `Source.version()` always returned 0.
+   - `SQLiteSource.version()` now changes with every committed write (the stat of the database file and its write-ahead log). So the check runs before the next answer after any write.
+   - The check takes about 15 ms in the test database; in the live demo, an answer right after a feed write took about 100 ms instead of 10 ms.
+   - The version is taken before the check, so a write during the check isn't missed.
+   - PostgreSQL still relies on the interval.
+2. **An emptied base table was healthy and gave blank answers.** The check now reports it as an error ("The base table timesheets is empty …"), so the source is unhealthy and `/api/ready` returns 503. An empty result from a source with no data says "this is not a real zero".
+
+**Rerun:** all nine changes were caught before the next answer. Revenue stored as text is refused, and the industry breakdown is left out rather than doubled.
+
+**Tests:** `tests/test_health.py` has 4 new tests and 1 updated. All of them fail without the fixes. Full suite: `Ran 268 tests`, `OK`.
+
+**Still open:**
+- PostgreSQL has no cheap write signal. Something like `pg_stat_database` or a change-log table would be needed.
+- A renamed value ("Cloud" → "Cloud & Infra") is not flagged, so a saved filter on the old value now matches nothing.
