@@ -81,6 +81,14 @@ class GovernedPathTests(unittest.TestCase):
             self.assertNotIn("Cloud", statement["sql"])
         self.assertIn(INJECTED, res["sql"][0]["params"])
 
+    def test_without_a_model_unreadable_words_are_named_one_by_one(self):
+        res = self.engine.ask("How many people were underutilized last month? What's the reason , how can such "
+                              "instances be avoided?", today=TODAY)
+        self.assertEqual(res["type"], "clarify")
+        self.assertIn("‘underutilized’", res["prompt"])
+        self.assertNotIn("underutilized such", res["prompt"])  # words from different sentences aren't run together
+        self.assertNotIn("rows", res)
+
     def unsure_rules(self):
         """The rules read something, but not confidently, so the local model is asked."""
         reading = self.engine.rules.parse("revenue", today=TODAY)

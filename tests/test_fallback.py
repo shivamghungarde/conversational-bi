@@ -1,6 +1,7 @@
 """Guarded SQL fallback (on-prem model drafts SQL the semantic model can't express) and the "Show steps" trace.
 
-The fallback is off by default (BI_SQL_FALLBACK=0). Switched on, it still runs only when the user picks it.
+When the rules can't read a question, the local model reads it into the governed query. When even that can't express
+it, the model drafts one guarded SELECT and the answer is marked Unverified (BI_SQL_FALLBACK=0 turns drafting off).
 
 The local model is a fake OpenAI-compatible server on 127.0.0.1, so the real HTTP path is exercised.
 
@@ -28,11 +29,13 @@ SHIP_DAYS = ("SELECT ship_mode, AVG(julianday(ship_date) - julianday(order_date)
 
 
 class FakeLocalModel(HTTPServer):
-    """Answers like an OpenAI-compatible endpoint. `sql` is what the next SQL draft returns (None: refuse)."""
+    """Answers like an OpenAI-compatible endpoint. `sql` is what the next SQL draft returns (None: refuse; a list:
+    one per draft, in order)."""
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.sql = SHIP_DAYS
+        self.semantic = None  # what the governed reading returns (None: "can't express it")
         self.requests = []
 
     @property
@@ -45,8 +48,13 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
         if body["response_format"]["json_schema"]["name"] == "sql_draft":
-            sql = self.server.sql
+            sql = self.server.sql.pop(0) if isinstance(self.server.sql, list) else self.server.sql
             content = {"answerable": sql is not None, "sql": sql or "", "note": "Average days from order to ship."}
+        elif self.server.semantic is not None and getattr(self.server, "semantic_minimal", False):
+            content = dict({"answerable": True, "reason": ""}, **self.server.semantic)  # optional fields left out
+        elif self.server.semantic is not None:
+            content = dict({"answerable": True, "dimensions": [], "filters": [], "time_range": None,
+                            "time_grain": None, "compare": None, "explain": False}, **self.server.semantic)
         else:
             content = {"answerable": False, "reason": "Not covered by the semantic model.", "metrics": [],
                        "dimensions": [], "filters": [], "time_range": None, "time_grain": None, "compare": None,
@@ -117,7 +125,12 @@ class FallbackTestCase(unittest.TestCase):
 
     def setUp(self):
         self.llm.sql = SHIP_DAYS
+        self.llm.semantic = None
+        self.llm.semantic_minimal = False
         self.llm.requests.clear()
+
+    def calls(self):
+        return [b["response_format"]["json_schema"]["name"] for b in self.llm.requests]
 
     def ask(self, question, **kw):
         return self.engine.ask(question, today=TODAY, **kw)
@@ -127,13 +140,14 @@ class FallbackTestCase(unittest.TestCase):
 
 
 class FallbackTests(FallbackTestCase):
-    def test_clarifying_question_offers_the_on_prem_model(self):
-        res = self.ask("What's the average shipping delay?")
+    def test_a_real_choice_is_still_asked_with_the_model_as_an_option(self):
+        res = self.ask("How is performance?")  # a vague word with several governed meanings: the user picks
         self.assertEqual(res["type"], "clarify")
+        self.assertEqual(self.calls(), [])
         self.assertEqual(res["options"][-1]["clarification"], {"draft": True})
         self.engine.llm.sql_fallback = False
         try:
-            res = self.ask("What's the average shipping delay?")
+            res = self.ask("How is performance?")
             self.assertNotIn({"draft": True}, [o["clarification"] for o in res["options"]])
         finally:
             self.engine.llm.sql_fallback = True
@@ -154,22 +168,33 @@ class FallbackTests(FallbackTestCase):
         (body,) = [b for b in self.llm.requests if b["response_format"]["json_schema"]["name"] == "sql_draft"]
         prompt = json.dumps(body)
         self.assertIn("orders: row_id INTEGER", prompt)
-        self.assertIn("Profit margin: SUM(o.profit)", prompt)
+        self.assertIn("Profit margin = SUM(o.profit)", prompt)
         self.assertNotIn("snapshot", prompt)
         for (customer,) in self.raw.execute("SELECT DISTINCT customer_name FROM orders LIMIT 50"):
             self.assertNotIn(customer, prompt)
 
-    def test_unknown_question_offers_a_draft_but_never_runs_one(self):
-        for question in ("zxqv blorp", "What's the weather on Mars?"):
+    def test_what_the_rules_cannot_read_goes_to_the_model(self):
+        for question in ("zxqv blorp", "What's the average shipping delay?",
+                         "How many customers were unhappy with shipping in 2021?"):  # a word the rules can't apply
             with self.subTest(question=question):
                 self.llm.requests.clear()
                 res = self.ask(question)
-                self.assertEqual(res["type"], "clarify")
-                self.assertEqual(res["ambiguity"], "unsupported")
-                self.assertEqual([o["clarification"] for o in res["options"]], [{"draft": True}])
-                self.assertNotIn("rows", res)
-                names = [b["response_format"]["json_schema"]["name"] for b in self.llm.requests]
-                self.assertNotIn("sql_draft", names)
+                self.assertEqual(self.calls(), ["semantic_query", "sql_draft"])  # governed reading first
+                self.assertEqual((res["type"], res["verified"]), ("draft", False))
+                self.assertTrue(res["label"].startswith("Unverified"))
+
+    def test_the_models_governed_reading_is_used_when_it_can_express_the_question(self):
+        self.llm.semantic = {"metrics": ["sales"], "dimensions": ["region"]}
+        res = self.ask("How did the wombats do on sales across regions?")
+        self.assertEqual(self.calls(), ["semantic_query"])  # no SQL drafted
+        self.assertEqual((res["type"], res["engine"], res["model"]), ("result", "local-llm", "fake"))
+        self.assertEqual(res["sql"], self.engine.query({"metrics": ["sales"], "dimensions": ["region"]})["sql"])
+
+    def test_a_model_outage_falls_back_to_the_rules_answer(self):
+        with patch.object(type(self.engine.llm), "interpret", side_effect=ConnectionRefusedError("down")):
+            res = self.ask("How many customers were unhappy with shipping in 2021?")
+        self.assertEqual(res["type"], "clarify")
+        self.assertIn("‘unhappy’", res["prompt"])
 
     def test_draft_discloses_what_its_limits_do_not_prove(self):
         res = self.draft()
@@ -192,6 +217,53 @@ class FallbackTests(FallbackTestCase):
         self.assertEqual(self.ask("Sales by region in 2021")["type"], "result")
         self.assertEqual(self.engine.freshness()["coverage"]["from"], "2018-01-03")
 
+    def drafts(self):
+        return [b for b in self.llm.requests if b["response_format"]["json_schema"]["name"] == "sql_draft"]
+
+    def test_a_draft_that_does_not_run_is_corrected_once(self):
+        self.llm.sql = ["SELECT ship_mode, nosuchcolumn FROM orders", SHIP_DAYS]
+        res = self.draft()
+        self.assertEqual((res["type"], res["verified"]), ("draft", False), res)
+        self.assertEqual(res["sql"], [{"sql": SHIP_DAYS, "params": []}])
+        self.assertIn("Asked the on-prem model to correct its SQL", [s["title"] for s in res["steps"]])
+        retry = self.drafts()[1]["messages"][1]["content"]
+        self.assertIn("nosuchcolumn FROM orders", retry)
+        self.assertIn("no such column", retry)
+
+    def test_a_blocked_draft_is_corrected_once_and_rechecked(self):
+        self.llm.sql = ["DELETE FROM orders", SHIP_DAYS]
+        self.assertEqual(self.draft()["type"], "draft")
+        self.llm.sql = ["DELETE FROM orders", "SELECT * FROM snapshot"]  # the correction is checked like any draft
+        res = self.draft()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["steps"][-1]["title"], "Blocked the drafted SQL")
+        self.assertEqual(self.raw.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 9994)
+
+    def test_only_one_correction(self):
+        self.llm.sql = ["SELECT nosuchcolumn FROM orders"] * 3
+        res = self.draft()
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(self.drafts()), 2)
+
+    def test_a_measure_used_as_a_column_is_named_in_the_correction(self):
+        self.llm.sql = ["SELECT region, profit_margin FROM orders GROUP BY region", SHIP_DAYS]
+        self.draft()
+        self.assertIn("Profit margin is not a column: write its expression SUM(o.profit)",
+                      self.drafts()[1]["messages"][1]["content"])
+
+    def test_a_slow_model_does_not_use_up_the_drafts_time_limit(self):
+        now = [1000.0]
+        llm = type(self.engine.llm)
+        original = llm.draft_sql
+
+        def slow(*args, **kwargs):
+            now[0] += 15  # the model takes longer than the 10 s statement limit to write the query
+            return original(*args, **kwargs)
+
+        with patch("bi.sources.time.monotonic", side_effect=lambda: now[0]), patch.object(llm, "draft_sql", slow):
+            res = self.draft()
+        self.assertEqual(res.get("type"), "draft", res.get("steps"))
+
     def test_model_refusal_and_row_cap(self):
         self.llm.sql = None
         res = self.draft()
@@ -209,25 +281,56 @@ class FallbackTests(FallbackTestCase):
         self.assertEqual(self.llm.requests, [])
 
 
-class DefaultOffTests(FallbackTestCase):
-    """With a local model configured but BI_SQL_FALLBACK unset, no path may run a drafted query."""
+class InterpreterTests(FallbackTestCase):
+    """What a small local model is given: bounded output, and the period already worked out by the rules."""
+
+    def test_the_rules_period_is_given_to_the_model_and_kept(self):
+        self.llm.semantic = {"metrics": ["sales"], "time_range": {"start": "2000-01-01", "end": "2000-02-01",
+                                                                  "label": "a wrong guess"}}
+        query, _ = self.engine.llm.interpret("wombat sales last quarter", today=TODAY)
+        self.assertEqual((query.time_range.start, query.time_range.end), ("2026-07-01", "2026-10-01"))
+        self.assertIn("Period: Last quarter = 2026-07-01 to 2026-10-01", self.llm.requests[0]["messages"][1]["content"])
+        self.llm.semantic = {"metrics": ["sales"]}
+        query, _ = self.engine.llm.interpret("wombat sales", today=TODAY)  # no period named: none invented
+        self.assertIsNone(query.time_range)
+
+    def test_output_is_bounded_and_only_essentials_are_required(self):
+        schema = self.engine.llm.schema
+        props = schema["properties"]
+        for key in ("metrics", "dimensions", "filters"):
+            self.assertIn("maxItems", props[key], key)
+        self.assertIn("maxItems", props["filters"]["items"]["properties"]["values"])
+        self.assertEqual(set(schema["required"]), {"answerable", "reason", "metrics", "dimensions"})
+
+    def test_a_reading_with_only_the_required_fields_is_accepted(self):
+        self.llm.semantic = {"metrics": ["sales"], "dimensions": ["region"]}
+        self.llm.semantic_minimal = True
+        query, _ = self.engine.llm.interpret("wombat sales by region", today=TODAY)
+        self.assertEqual((query.metrics, query.dimensions, query.filters), (["sales"], ["region"], []))
+
+
+class SwitchedOffTests(FallbackTestCase):
+    """Drafting is on by default when a local model is set; BI_SQL_FALLBACK=0 stops every path to a drafted query."""
+
+    def interpreter(self, **env):
+        import os
+        with patch.dict("os.environ", dict({"BI_LOCAL_LLM_URL": self.llm.url, "BI_LOCAL_LLM_MODEL": "fake"}, **env)):
+            if "BI_SQL_FALLBACK" not in env:
+                os.environ.pop("BI_SQL_FALLBACK", None)
+            from bi.llm import LocalInterpreter
+            return LocalInterpreter(self.engine.model, {})
 
     def setUp(self):
         super().setUp()
-        with patch.dict("os.environ", {"BI_LOCAL_LLM_URL": self.llm.url, "BI_LOCAL_LLM_MODEL": "fake"}, clear=False):
-            import os
-            os.environ.pop("BI_SQL_FALLBACK", None)
-            from bi.llm import LocalInterpreter
-            self.default = LocalInterpreter(self.engine.model, {})
         self.saved = self.engine.llm.sql_fallback
-        self.engine.llm.sql_fallback = self.default.sql_fallback
+        self.engine.llm.sql_fallback = self.interpreter(BI_SQL_FALLBACK="0").sql_fallback
 
     def tearDown(self):
         self.engine.llm.sql_fallback = self.saved
 
-    def test_off_unless_switched_on(self):
-        self.assertTrue(self.default.available)
-        self.assertFalse(self.default.sql_fallback)
+    def test_on_by_default_and_off_with_zero(self):
+        self.assertTrue(self.interpreter().sql_fallback)
+        self.assertFalse(self.engine.llm.sql_fallback)
 
     def test_no_path_reaches_a_draft(self):
         cases = [("zxqv blorp", None), ("What's the average shipping delay?", None),
@@ -239,8 +342,7 @@ class DefaultOffTests(FallbackTestCase):
                 self.assertNotEqual(res.get("type"), "draft")
                 self.assertNotIn("rows", res)
                 self.assertNotIn({"draft": True}, [o["clarification"] for o in res.get("options", [])])
-                names = [b["response_format"]["json_schema"]["name"] for b in self.llm.requests]
-                self.assertNotIn("sql_draft", names)
+                self.assertNotIn("sql_draft", self.calls())
 
     def test_http_draft_request_is_refused(self):
         from fastapi.testclient import TestClient

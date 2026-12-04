@@ -37,6 +37,7 @@ for(const [values,kind] of [[[-500,100],'currency'],[[-500,-200],'currency'],[[1
 for(const text of ['=HYPERLINK("bad")','+cmd','@SUM(1)',' -formula']){assert(t.csvCell(text).startsWith('"\''));cases++;}
 assert.equal(t.csvCell(-500),'"-500"'); cases++;
 assert.equal(t.fmt(123,'currency_EUR'),'€123.00');cases++;
+assert.equal(t.fmt(0.680921,'raw'),'0.6809');assert.equal(t.fmt(0.68,'number'),'0.7');cases++; // drafts keep their precision
 const res={query:{dimensions:['region']},rows:[{region:'India',revenue:-500},{region:'Europe',revenue:100}]};
 const chart=t.barChart(res,'revenue',modelA);
 assert(chart.children.filter(n=>n.tag==='path').some(n=>/h-/.test(n.attrs.d)));cases++;

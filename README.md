@@ -175,13 +175,27 @@ Run it on a schedule or before a release (exit code 1 when anything is broken):
 | `BI_DATA_CLASSIFICATION` | `synthetic` | This release supports the synthetic demo profile only |
 | `BI_SOURCE_CLASSIFICATION` | unset | Required value `synthetic` when `BI_SOURCE` is configured |
 | `BI_DEMO` | `1` | `0` hides the demo dataset |
-| `BI_LIVE` / `BI_LIVE_INTERVAL` | `1` / `8` | Demo live feed of late timesheets, and seconds between batches |
-| `BI_LOCAL_LLM_URL` / `BI_LOCAL_LLM_MODEL` | off | Optional **self-hosted** model (Ollama, vLLM, LM Studio) for unusual phrasings. Private-network addresses only. **Tested against a stand-in OpenAI-compatible server only**; no real local model was available while building. |
-| `BI_SQL_FALLBACK` | `0` | Off by default: a question the semantic model can't express is refused with a hint, and no drafted SQL runs. `1` (synthetic demo only, with a local model set) adds **Something else: let the on-prem model try** to that refusal. Only when the user picks it does the model write one SELECT from table and column names (never data rows). The SELECT must pass `bi/sqlguard.py` and the database's own checks, and it runs read-only under the statement deadline with a 200-row cap. The answer is marked **Unverified**. These limits bound what the query can touch; they don't show that it is correct, and the row cap doesn't limit the work the database does. |
+| `BI_LIVE` / `BI_LIVE_INTERVAL` | `1` / `8` | Demo live feed of late timesheets, then up to 200 small corrections per run, and seconds between batches. Both reach only the open (current) month: earlier months are closed and never change, and answers that include the open month say so (`governance.period_close`). `0` freezes the data. |
+| `BI_LOCAL_LLM_URL` / `BI_LOCAL_LLM_MODEL` | off | Optional **self-hosted** model (Ollama, vLLM, LM Studio) for unusual phrasings. Private-network addresses only. Regression tests use a stand-in OpenAI-compatible server; manually tried with Ollama `llama3.1:8b` on an Apple M5 (see *Local model* below). |
+| `BI_LOCAL_LLM_TIMEOUT` | `30` | Seconds to wait for one model reply. Each drafted query still gets its own statement deadline, however long the model took. |
+| `BI_SQL_FALLBACK` | `1` | Only applies when a local model is set (`BI_LOCAL_LLM_URL`). If the built-in rules can't read a question (no confident reading, words they can't apply, or no measure found), the model first reads it into the governed query, which is checked and compiled like any other. If even that can't express it (for example "people below 70% utilization"), the model writes one SELECT from table and column names (never data rows). It must pass `bi/sqlguard.py` and the database's own checks, and runs read-only under the statement deadline with a 200-row cap. The answer is marked **Unverified**: these limits bound what the query can touch, not whether it is right. A genuine choice (which meaning of "performance") is still asked. `0` turns drafting off. |
 | `BI_HEALTH_INTERVAL` | `300` | Seconds between automatic model health checks while running; `0` turns the timer off |
 | `BI_DEMO_POSTGRES_URL` | off | Runs the Superstore demo on PostgreSQL (a URL, or `embedded`) |
 | `PORT` / `BI_HOST` | `8765` / `127.0.0.1` | Where the server listens. `BI_HOST` must be a loopback address: the demo has no authentication |
 | `BI_DATA_DIR` | `data/synthetic/` | Demo database, uploads, cache and the question log |
+
+### Local model (Ollama)
+
+```bash
+brew install ollama && ollama serve          # or: brew services start ollama
+ollama pull llama3.1:8b                      # about 4.9 GB
+BI_LOCAL_LLM_URL=http://127.0.0.1:11434 BI_LOCAL_LLM_MODEL=llama3.1:8b ./run.sh
+```
+
+What was seen on an Apple M5 with 16 GB (synthetic data, manual runs, not a benchmark): a governed reading takes about
+3–6 s and a drafted query about 8–16 s. A small model can still misread a question (for example dropping a filter it
+was given) and can write a query that doesn't run; the app gives it one chance to correct a draft that is blocked or
+fails, then stops. Drafted answers stay **Unverified**: check the SQL shown with them.
 
 ## What a user can do
 
@@ -200,10 +214,10 @@ Run it on a schedule or before a release (exit code 1 when anything is broken):
 - **Trust it:** chips show what was understood, **Show steps** lists every step taken (source, interpretation,
   compiled SQL, read-only run, narration) followed by the exact SQL, and each answer shows its "as of" time. The
   open/closed choice is remembered.
-- **Go beyond the model, carefully (opt-in):** with `BI_SQL_FALLBACK=1` and a local model configured, a question
-  no governed measure fits offers "Something else: let the on-prem model try". Nothing is drafted until the user
-  picks it, the answer is clearly marked Unverified, and a blocked draft shows what was refused and why. By default
-  the option isn't offered.
+- **Go beyond the model, carefully:** with a local model configured, a question the built-in rules can't read goes
+  to the model. It is first read into the governed query; when the governed definitions can't express it, the model
+  drafts a guarded query and the answer is clearly marked Unverified. A blocked draft shows what was refused and why.
+  Without a local model, the agent names the words it couldn't apply and asks you to rephrase.
 - **Start from examples:** sample questions come from the dataset's semantic model through `/api/samples`, rotate
   in the input placeholder (Alt + Enter accepts one) and appear as starter cards on an empty screen.
 

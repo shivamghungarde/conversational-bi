@@ -60,6 +60,9 @@ FIRST_DAY = dt.date(2025, 1, 1)
 HIRE_WAVE = dt.date(2026, 9, 1)
 N_EMPLOYEES = 132
 LATE_DAYS = 3          # the last N working days are only partly submitted (the live backlog)
+# Months before the current one are closed: neither late timesheets nor corrections reach them, so an answer about a
+# closed month doesn't change while the app runs. Matches governance.period_close = "month" in the semantic model.
+MAX_CORRECTIONS = 200  # corrections per run of the app, so even the open month settles
 
 FIRST_NAMES = ["Aarav", "Maya", "Liam", "Priya", "Noah", "Sofia", "Arjun", "Emma", "Kenji", "Zara", "Lucas",
                "Ananya", "Mateo", "Chloe", "Rohan", "Isla", "Wei", "Amara", "Diego", "Freya", "Kabir", "Nina"]
@@ -145,6 +148,7 @@ def build(db_path: Path, end: dt.date | None = None, seed: int = 7, backlog: boo
     assignment: dict = {}
     staffed_month = False
     late_from = list(_workdays(end - dt.timedelta(days=10), end))[-LATE_DAYS:]
+    open_from = end.replace(day=1)  # late timesheets only in the open month: closed months are complete
     for day in _workdays(FIRST_DAY, end):
         iso = day.isoformat()
         active = [(pid, p) for pid, p in projects if p[4] <= iso <= p[5]]
@@ -179,7 +183,7 @@ def build(db_path: Path, end: dt.date | None = None, seed: int = 7, backlog: boo
             row = (entry, iso, eid, pid, 8.0, billable, 8.0 - billable, revenue, round(8.0 * cost, 2),
                    f"{iso}T18:00:00")
             entry += 1
-            if backlog and day in late_from and rng.random() < (0.75 - 0.2 * late_from.index(day)):
+            if backlog and day in late_from and day >= open_from and rng.random() < (0.75 - 0.2 * late_from.index(day)):
                 backlog_rows.append(row)
             else:
                 rows.append(row)
@@ -208,9 +212,11 @@ def ensure(db_path: Path) -> None:
 class LiveFeeder(threading.Thread):
     """Moves late timesheets from the backlog into the live table, a few every `interval` seconds."""
 
-    def __init__(self, db_path: Path, interval: float = 8.0, batch: int = 6):
+    def __init__(self, db_path: Path, interval: float = 8.0, batch: int = 6, max_corrections: int = MAX_CORRECTIONS,
+                 today=dt.date.today):
         super().__init__(daemon=True, name="live-feeder")
         self.db_path, self.interval, self.batch = db_path, interval, batch
+        self.corrections_left, self.today = max_corrections, today
         self.stopped = threading.Event()
 
     def step(self) -> int:
@@ -227,16 +233,22 @@ class LiveFeeder(threading.Thread):
                 con.execute(f"DELETE FROM timesheet_backlog WHERE entry_id IN ({marks})", ids)
                 con.commit()
                 return len(ids)
-            # Backlog done: keep the demo live with small timesheet corrections on recent days.
+            # Backlog done: keep the demo live with a few small timesheet corrections on recent days of the open
+            # month only (closed months never change), up to a fixed number per run.
+            if self.corrections_left <= 0:
+                return 0
             now = dt.datetime.now().isoformat(timespec="seconds")
+            open_from = self.today().replace(day=1).isoformat()
             cur = con.execute(
                 "UPDATE timesheets SET billable_hours = billable_hours + 0.5, "
                 "nonbillable_hours = nonbillable_hours - 0.5, "
                 "revenue = revenue + 0.5 * (SELECT bill_rate FROM employees e WHERE e.employee_id = timesheets.employee_id), "
                 "submitted_at = ? WHERE entry_id IN (SELECT entry_id FROM timesheets WHERE project_id IS NOT NULL "
-                "AND billable_hours <= available_hours - 0.5 AND work_date >= date((SELECT MAX(work_date) FROM timesheets), '-7 days') "
-                "ORDER BY random() LIMIT 2)", (now,))
+                "AND billable_hours <= available_hours - 0.5 AND work_date >= ? "
+                "AND work_date >= date((SELECT MAX(work_date) FROM timesheets), '-7 days') "
+                "ORDER BY random() LIMIT ?)", (now, open_from, min(2, self.corrections_left)))
             con.commit()
+            self.corrections_left -= cur.rowcount
             return cur.rowcount
         finally:
             con.close()

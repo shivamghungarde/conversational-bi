@@ -20,6 +20,8 @@ import sqlite3
 import sys
 from decimal import Decimal
 
+from .sources import _deadline
+
 MAX_ROWS = 200
 MAX_LENGTH = 4000
 
@@ -140,6 +142,9 @@ def execute(source, sql: str, allowed_tables: set) -> dict:
             names = [d[0] for d in cur.description]
             fetched = cur.fetchall()
     else:
+        # The snapshot's deadline also covered the time spent waiting for the model to write this draft: give the
+        # statement its own (Postgres's statement_timeout is per statement already).
+        _deadline(con)
         con.set_authorizer(_authorizer(allowed))
         try:
             cur = con.execute(capped)
