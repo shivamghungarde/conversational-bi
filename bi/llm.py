@@ -29,7 +29,14 @@ import urllib.request
 import http.client
 from urllib.parse import urlparse
 
-from .parser import ALL_TIME, parse_time
+from .parser import ALL_TIME, MONTHS, parse_time
+
+# Words that put a question in time. Without one, a period in the model's reading was invented.
+TIME_WORDS = re.compile(r"\b(?:" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r"|(?:19|20)\d{2}|q[1-4]|"
+                        r"day|days|today|yesterday|tomorrow|tonight|week|weeks|weekend|month|months|quarter|quarters|"
+                        r"year|years|ytd|mtd|qtd|since|until|till|before|after|between|ago|during|recent|recently|"
+                        r"lately|christmas|xmas|easter|diwali|holidays?|season|summer|winter|spring|autumn|fall|"
+                        r"\d{1,2}[/-]\d{1,2})\b")
 from .semantic import GRAINS, SemanticModel, SemanticQuery
 
 # Local models can take a few seconds per reading; set BI_LOCAL_LLM_TIMEOUT for slower hardware.
@@ -198,6 +205,7 @@ def unknown_measure(measure: str, model: SemanticModel, schema_text: str) -> str
 class LocalInterpreter:
     def __init__(self, model: SemanticModel, dimension_values: dict):
         self.model = model
+        self.coverage = None  # (first, last) date in the data; the engine sets it
         self.url = os.environ.get("BI_LOCAL_LLM_URL", "").rstrip("/")
         self.model_name = os.environ.get("BI_LOCAL_LLM_MODEL", "")
         # Guarded SQL fallback for questions the governed definitions can't express. Only ever used when a local
@@ -219,7 +227,7 @@ class LocalInterpreter:
         """Return (SemanticQuery | None, message). None means 'not answerable'."""
         today = today or dt.date.today()
         user = f"Today: {today.isoformat()}\n"
-        period, _ = parse_time(question.lower(), today)
+        period, _ = parse_time(question.lower(), today, self.coverage)
         if period is not None:  # dates are the rules' strength: work them out here rather than ask the model
             user += f"Period: {period.label} = {period.start} to {period.end}\n"
         if context is not None:
@@ -234,6 +242,10 @@ class LocalInterpreter:
             query.time_range = period
         elif ALL_TIME.search(question.lower()):  # "all time": no period, not one the model makes up
             query.time_range = None
+        elif query.time_range is not None and not TIME_WORDS.search(question.lower()):
+            # A period the question never mentions ("Today", "This period") is made up: keep the conversation's
+            # period, or none.
+            query.time_range = context.time_range if context is not None else None
         return query, ""
 
     # ---- guarded SQL fallback ------------------------------------------------
@@ -271,7 +283,7 @@ class LocalInterpreter:
                                                    "note": {"type": "string", "maxLength": 300}},
                   "required": ["measure", "answerable", "sql", "note"]}
         user = f"Today: {today.isoformat()}\n"
-        period, _ = parse_time(question.lower(), today)
+        period, _ = parse_time(question.lower(), today, self.coverage)
         if period is not None:
             user += f"Period: {period.label} = {period.start} (inclusive) to {period.end} (exclusive)\n"
         user += f"Question: {question}"

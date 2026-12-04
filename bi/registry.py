@@ -81,7 +81,8 @@ class Registry:
             else:
                 con = source.con
                 (count,) = con.execute(f'SELECT COUNT(*) FROM "{source.table}"').fetchone()
-                spec = autosemantic.infer(source.table, source.columns, path.stem.replace("_", " ").title(), count)
+                spec = autosemantic.infer(source.table, source.columns, path.stem.replace("_", " ").title(), count,
+                                         source.span)
                 model_path.write_text(json.dumps(spec, indent=2))
                 model = SemanticModel(spec, source.dialect)
             digest = hashlib.sha256(str((identity or path).resolve()).encode()).hexdigest()[:16]

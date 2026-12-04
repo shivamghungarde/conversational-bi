@@ -666,3 +666,56 @@ and after each change.
 **Still open:**
 - PostgreSQL has no cheap write signal. Something like `pg_stat_database` or a change-log table would be needed.
 - A renamed value ("Cloud" → "Cloud & Infra") is not flagged, so a saved filter on the old value now matches nothing.
+
+### Follow-up: a leave tracker as a source (4 December 2026)
+
+I uploaded a synthetic Excel leave tracker (216 bookings, 114 people, December 2026 to March 2027, with each person's
+current project) and asked 12 questions, including follow-ups.
+
+**Before this change, the answers went wrong in these ways:**
+- Most questions went to the local model, because the draft model only knew the column headers. "leave days",
+  "people", "projects" and "booked" were all unknown. The model then invented periods ("Today") or dropped filters.
+- "January" meant January 2026, which is before the data starts.
+- "annual" in "annual leave" was read as a yearly breakdown.
+- "who" listed employee IDs.
+- Only the start date was used, so a booking from 28 December to 8 January counted wholly in December. A question like "who is off on 24 December" couldn't be answered.
+- Users saw validation messages such as "Pick at least one metric."
+- Auto-routing sent leave questions to the Delivery source.
+
+**Changes:**
+1. **Bookings by day.**
+   - A start/end date pair with the same stem is mirrored as one row per working day of each booking. A booking with only weekend days keeps one row.
+   - The draft model reads that table. *Leave days* counts each person once per day, so overlapping bookings for the same person aren't counted twice: 968 days, against 1,012 booked days.
+   - *Leave bookings* counts rows.
+   - Numbers per booking are spread over the booking's days, so they still add up.
+2. **Draft vocabulary.**
+   - The subject comes from the file name ("leave"), which gives "leave days", "on leave" and "off".
+   - Person ID counts get "people" and "headcount".
+   - The last word of a label becomes a synonym ("projects"), but never for a Yes/No column.
+   - "Who" groups by the name column, not the ID.
+3. **Dates.**
+   - A month or quarter named without a year falls in the data's own range.
+   - New phrases: single days ("24 December"), "next week / month / quarter / N weeks", and a month on its own ("what about January?").
+   - A trend with no period covers all the data when the data runs past today.
+4. **Parser.**
+   - A value name beats a grain word or a measure word ("annual leave").
+   - A value shared by two columns is settled by the column named next to it ("no backfill arranged").
+   - Filler words such as "booked" are ignored.
+5. **Local model guard.**
+   - A period the question never mentions is dropped.
+   - A value the question names exactly is kept, with a note.
+   - A reading that fails validation gets a plain refusal.
+   - The SQL draft prompt for file sources no longer crashes: it read `source.columns` as a method.
+
+**Rerun:**
+- Of the 12 questions, 10 are now answered by the rules alone, with correct figures.
+- Auto-routing picks the tracker for every leave question.
+- Before the change, 9 went to the local model and 4 were wrong.
+
+**Tests:** `tests/test_spans.py` has 21 tests. Full suite: `Ran 289 tests`, `OK`.
+
+**Still open:**
+- **Cross-source questions** need both the tracker and the timesheets: "people on leave in December who were underutilized last month", or "share of a project team's capacity lost to leave". Answering them needs a join between sources on a shared key, which is a separate design.
+- **Public holidays** aren't known, so 1 January counts as a working day.
+- **Rejected bookings** still count as leave. To exclude them, add a filter in the sidecar, or ask "approved leave".
+

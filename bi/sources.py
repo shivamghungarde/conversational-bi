@@ -183,6 +183,7 @@ class FileSource(Source):
         self.cache_dir = Path(cache_dir)
         self.table = identifier(self.path.stem) or "data"
         self.columns: list = []   # [{name, label, type}]
+        self.span = None          # a start/end date pair, expanded to one row per working day (see find_span)
         self.loaded_mtime = None
         self.loaded_at = None
         self._lock = threading.RLock()
@@ -226,11 +227,25 @@ class FileSource(Source):
         defs = ", ".join(f'"{c["name"]}" {"REAL" if c["type"] == "number" else "TEXT"}' for c in columns)
         con.execute(f'CREATE TABLE "{self.table}" ({defs})')
         marks = ", ".join("?" for _ in columns)
-        con.executemany(f'INSERT INTO "{self.table}" VALUES ({marks})',
-                        [[c["convert"](v) for c, v in zip(columns, r)] for r in rows])
+        converted = [[c["convert"](v) for c, v in zip(columns, r)] for r in rows]
+        con.executemany(f'INSERT INTO "{self.table}" VALUES ({marks})', converted)
+        span = find_span(columns, converted)
+        if span:
+            span["table"] = f"{self.table}_days"
+            names = {c["name"] for c in columns}
+            span["day"] = next(n for n in ("day", "span_day", "calendar_day") if n not in names)
+            con.execute(f'DROP TABLE IF EXISTS "{span["table"]}"')
+            con.execute(f'CREATE TABLE "{span["table"]}" ({defs}, "{span["day"]}" TEXT, "_row" INTEGER, '
+                        f'"_days" INTEGER, "_share" REAL)')
+            si, ei = (next(i for i, c in enumerate(columns) if c["name"] == span[k]) for k in ("start", "end"))
+            con.executemany(f'INSERT INTO "{span["table"]}" VALUES ({marks}, ?, ?, ?, ?)',
+                            ([*r, day, n, worked, share] for n, r in enumerate(converted, 1)
+                             for day, worked, share in span_days(r[si], r[ei])))
+            con.execute(f'CREATE INDEX "{span["table"]}_day" ON "{span["table"]}" ("{span["day"]}")')
         con.commit()
         con.close()
         old = self._cache_path
+        self.span = span
         self._cache_path, self.columns = target, [{k: c[k] for k in ("name", "label", "type", "distinct", "percent", "currency")}
                                                   for c in columns]
         self.loaded_mtime, self.loaded_at = mtime, dt.datetime.now()
@@ -269,6 +284,52 @@ def identifier(text: str) -> str:
     if ident and ident[0].isdigit():
         ident = "c_" + ident
     return ident
+
+
+# A start/end pair ("Start Date"/"End Date", "Leave From"/"Leave To") describes a span of days: a leave booking,
+# an assignment, an outage. Counted by its first date, a booking from 28 Dec to 8 Jan sits wholly in December and
+# "who is off on 5 Jan" can't be answered. The file is also mirrored one row per working day (Mon-Fri) of each span.
+SPAN_START = re.compile(r"(^|_)(start|starts|starting|from|begin|begins|first)(_|$)")
+SPAN_END = re.compile(r"(^|_)(end|ends|ending|to|until|till|finish|last)(_|$)")
+MAX_SPAN_DAYS = 400
+MAX_SPAN_ROWS = 500_000
+
+
+def find_span(columns: list, rows: list) -> dict | None:
+    """The first start/end date pair with the same stem whose spans are mostly sensible, or None."""
+    dates = [(i, c) for i, c in enumerate(columns) if c["type"] == "date"]
+    for si, s in dates:
+        if not SPAN_START.search(s["name"]):
+            continue
+        stem = SPAN_START.sub("_", s["name"]).strip("_")
+        for ei, e in dates:
+            if ei == si or not SPAN_END.search(e["name"]) or SPAN_END.sub("_", e["name"]).strip("_") != stem:
+                continue
+            pairs = [(r[si][:10], r[ei][:10]) for r in rows if r[si] and r[ei]]
+            ok = [p for p in pairs if p[0] <= p[1]
+                  and (dt.date.fromisoformat(p[1]) - dt.date.fromisoformat(p[0])).days <= MAX_SPAN_DAYS]
+            total = sum((dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days + 1 for a, b in ok)
+            if pairs and len(ok) >= 0.95 * len(pairs) and total <= MAX_SPAN_ROWS:
+                words = re.sub(r"_?date$|^date_?", "", stem)
+                return {"start": s["name"], "end": e["name"], "subject": words.replace("_", " ").strip() or None}
+    return None
+
+
+def span_days(start, end) -> list:
+    """(day, working day 1/0, share) rows for one span. Each row carries an equal share of the span, so a per-span
+    number (days booked, cost) summed over rows still adds up to the span's own figure. A span with no working days
+    (a weekend, or bad dates) keeps one row on its start date so it is still counted once."""
+    if not start:
+        return []
+    first = dt.date.fromisoformat(start[:10])
+    last = dt.date.fromisoformat(end[:10]) if end else first
+    if last < first or (last - first).days > MAX_SPAN_DAYS:
+        last = first
+    days = [first + dt.timedelta(n) for n in range((last - first).days + 1)]
+    work = [d for d in days if d.weekday() < 5]
+    if not work:
+        return [(first.isoformat(), 0, 1.0)]
+    return [(d.isoformat(), 1, 1 / len(work)) for d in work]
 
 
 def read_table(path: Path) -> tuple:

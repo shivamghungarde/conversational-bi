@@ -1,6 +1,7 @@
 """The agent: question -> interpretation -> (clarify | governed query | driver analysis) -> answer."""
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 from . import explain, health, narrate, sqlguard
 from .llm import LocalInterpreter
 from .parser import RuleParser, default_trend_range, _add_months, _month_start, _quarter_start
-from .semantic import QueryError, SemanticModel, SemanticQuery, TimeRange, run
+from .semantic import Filter, QueryError, SemanticModel, SemanticQuery, TimeRange, run
 
 CONFIDENT = 0.5
 DRAFT_LABEL = "Unverified: written by the on-prem model, not by the governed definitions"
@@ -45,6 +46,15 @@ class SourceFailure(Exception):
     def __init__(self, q, started: float):
         super().__init__("source failure")
         self.q, self.started = q, started
+
+
+def _plain_problem(problem: str) -> str:
+    """Validation messages are written for the query builder; say what they mean for a question."""
+    if "at least one metric" in problem:
+        return "no measure in it matches one this data has."
+    if "Time range" in problem or "Invalid isoformat" in problem:
+        return "the period it implies doesn't make sense."
+    return problem[0].lower() + problem[1:] if problem else "it didn't fit the data."
 
 
 def guarded(snapshot=False):
@@ -252,8 +262,9 @@ class Engine:
                 values[name] = sorted((v for (v,) in fetched[:2000] if v is not None),
                                       key=str)
             self.dimension_values = values
-            self.rules = RuleParser(self.model, values)
-            self.llm = LocalInterpreter(self.model, values)
+            rules, llm = RuleParser(self.model, values), LocalInterpreter(self.model, values)
+            rules.coverage = llm.coverage = self._coverage()
+            self.rules, self.llm = rules, llm
             self._values_key = key
 
     def catalog(self) -> dict:
@@ -264,6 +275,17 @@ class Engine:
         cat.update(id=self.id, llm_enabled=self.llm.available, llm_error=self.llm.error, health=self.health_summary(),
                    source=self.source.type_word, freshness=self.freshness(), definitions=self._definitions())
         return cat
+
+    def _coverage(self) -> tuple | None:
+        t = self.model.time
+        if not t:
+            return None
+        try:
+            lo, hi = health._run(self.source.con, f"SELECT MIN({t['sql']}), MAX({t['sql']}) "
+                                                  + self.model.from_clause({t["join"]} if t.get("join") else ()))[0]
+        except Exception:
+            return None
+        return (str(lo)[:10], str(hi)[:10]) if lo and hi else None
 
     def freshness(self) -> dict:
         """When the data last changed, so every answer can say how current it is."""
@@ -312,8 +334,27 @@ class Engine:
                     if self.llm.sql_fallback:  # the model writes a guarded query; the answer is marked Unverified
                         return self._fallback(question, message, today, started, steps)
                     return self._not_covered(question, message, started, steps)
-                q, engine, notes = llm_q, "local-llm", []
-                interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
+                problem = self._reading_problem(llm_q)
+                if problem and interp.ambiguities:
+                    pass  # the rules' question ("which measure?") is more use than the model's unusable reading
+                elif problem:
+                    _step(steps, "Read the question", f"The on-prem language model's reading didn't fit the "
+                                                      f"semantic model ({problem.rstrip('.')})")
+                    return self._unanswerable(question, "I couldn't read that as a question about this data: "
+                                              + _plain_problem(problem) + " Try naming a measure (like "
+                                              + ", ".join(self.model.metrics[m]["label"].lower()
+                                                          for m in self.model.featured_metrics[:3])
+                                              + ") and a period.", started, steps)
+                else:
+                    q, engine, notes = llm_q, "local-llm", []
+                    interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
+                    # A value the question names exactly ("Granite Cloud Migration") is certain; a reading that
+                    # leaves it out answers about everything instead.
+                    for f in interp.matched["filters"]:
+                        if f["op"] == "in" and not any(x.dimension == f["dimension"] for x in q.filters):
+                            q.filters.append(Filter(f["dimension"], f["op"], list(f["values"])))
+                            notes.append(f"Kept the filter you named: {self.model.dimensions[f['dimension']]['label']}"
+                                         f" = {', '.join(map(str, f['values']))}.")
             except Exception as exc:  # local model down or returned bad JSON: use the rule parser's result
                 notes.append(f"The local language model was unavailable ({type(exc).__name__}); "
                              f"used the built-in interpreter.")
@@ -361,7 +402,7 @@ class Engine:
                 q.time_range = _last_month(today)
             return self.explain(q, None, today, started)
         if q.time_grain and not q.time_range:
-            q.time_range = default_trend_range(q.time_grain, today)
+            q.time_range = default_trend_range(q.time_grain, today, self.rules.coverage)
         if q.compare and not q.time_range:
             q.time_range = TimeRange(dt.date(today.year, 1, 1).isoformat(),
                                      (today + dt.timedelta(days=1)).isoformat(), "Year to date")
@@ -598,6 +639,14 @@ class Engine:
         return any(a["kind"] == "constraint" or (a["kind"] == "metric" and not a.get("term"))
                    for a in interp.ambiguities)
 
+    def _reading_problem(self, q: SemanticQuery) -> str | None:
+        """Why a model's reading can't run, in the semantic model's words, or None."""
+        try:
+            self.model.validate(copy.deepcopy(q))
+        except (QueryError, ValueError, TypeError) as exc:
+            return str(exc) or type(exc).__name__
+        return None
+
     @staticmethod
     def _real_choice(interp) -> bool:
         """A vague word with several governed meanings ("performance"): ask which one, even if nothing else matched."""
@@ -712,7 +761,7 @@ class Engine:
     def _schema_for_llm(self, allowed: set) -> str:
         lines = ["Tables:"]
         for table in sorted(allowed):
-            lines.append(f"- {table}: " + ", ".join(f"{c} {t}".strip() for c, t in self.source.columns(table)))
+            lines.append(f"- {table}: " + ", ".join(f"{c} {t}".strip() for c, t in health.columns_of(self.source, table)))
         lines.append("Governed definitions (the alias before each dot is a table above):")
         alias = {self.model.spec["base_alias"]: sqlguard._bare(self.model.spec["base_table"])}
         alias.update({j["alias"]: sqlguard._bare(j["table"]) for j in self.model.joins.values()})
