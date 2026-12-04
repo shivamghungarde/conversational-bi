@@ -427,6 +427,17 @@ function render(msg, res, origin, keepExplore) {
     return;
   }
 
+  if (res.type === "linked") {  // two sources joined on a declared key: governed, but no single query to build on
+    msg.query = null;
+    setupMeta(msg, res, wasOpen);
+    $(".refresh", el).hidden = true;
+    $(".answer", el).replaceChildren(
+      h("p", { class: "model-note" }, `Joined: ${(res.sources || []).map((s) => s.label).join(" + ")} on ${res.link.key.toLowerCase()} · link ${res.link.version}`),
+      h("p", { class: "lead" }, res.answer));
+    renderTable(msg, res.columns, res.rows, null, "Joined result", res);
+    fillSteps(el, res);
+    return;
+  }
   if (res.type === "draft") {
     msg.query = null;
     setupMeta(msg, res, true);

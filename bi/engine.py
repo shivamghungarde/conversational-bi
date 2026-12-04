@@ -820,11 +820,12 @@ class Engine:
         self._log(out)
         return out
 
-    def _log(self, out: dict) -> None:
-        """Append every question to a local JSONL log: the raw material for improving synonyms and evals."""
+    def _log(self, out: dict, dataset: str | None = None) -> None:
+        """Append every question to a local JSONL log: the raw material for improving synonyms and evals.
+        `dataset` names a joined answer's link instead of this source."""
         if not self.log_path:
             return
-        entry = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "dataset": self.id,
+        entry = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "dataset": dataset or self.id,
                  "question": out.get("question"), "ok": out.get("ok"), "type": out.get("type"),
                  "engine": out.get("engine"), "confidence": out.get("confidence"), "query": out.get("query"),
                  "ambiguity": out.get("ambiguity"), "error": out.get("error"), "elapsed_ms": out.get("elapsed_ms")}

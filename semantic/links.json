@@ -1,0 +1,63 @@
+{
+  "links": [
+    {
+      "name": "leave_delivery_people",
+      "label": "Leave tracker + Delivery",
+      "description": "People in an uploaded leave tracker are Delivery consultants: tracker Employee ID E0012 is consultant 12.",
+      "governance": {
+        "status": "demo",
+        "version": "1.0.0",
+        "owner": null,
+        "note": "Definitions for the synthetic demo only. No business owner has approved them."
+      },
+      "key": {
+        "label": "Consultant",
+        "normalize": "digits"
+      },
+      "sides": {
+        "delivery": {
+          "match": {"model": "professional_services"},
+          "key": {"name": "consultant_id", "label": "Consultant ID", "sql": "t.employee_id"},
+          "name": "consultant",
+          "metric": "utilization",
+          "words": ["utilization", "utilisation", "underutilized", "underutilised", "under-utilized", "under-utilised",
+                    "under utilized", "under utilised", "capacity", "billability", "chargeability"]
+        },
+        "leave": {
+          "match": {"dimensions": ["employee_id", "employee_name"], "metrics": ["days"]},
+          "key": {"dimension": "employee_id"},
+          "name": "employee_name",
+          "metric": "days",
+          "words": ["leave", "time off", "days off", "absent", "out of office", "holiday", "holidays", "vacation"]
+        }
+      },
+      "conditions": {
+        "underutilized": {
+          "side": "delivery",
+          "metric": "utilization",
+          "op": "<",
+          "value": 0.7,
+          "label": "utilization below 70%",
+          "words": ["underutilized", "underutilised", "under-utilized", "under-utilised", "under utilized",
+                    "under utilised", "low utilization", "low utilisation"]
+        },
+        "on_leave": {
+          "side": "leave",
+          "metric": "days",
+          "op": ">",
+          "value": 0,
+          "label": "at least one leave day",
+          "words": ["leave", "time off", "days off", "absent", "out of office", "holiday", "holidays", "vacation"]
+        }
+      },
+      "capacity": {
+        "team_side": "delivery",
+        "team_metric": "headcount",
+        "leave_side": "leave",
+        "leave_metric": "days",
+        "label": "Share of capacity lost to leave",
+        "rule": "Capacity = team members × working days (Monday to Friday, no public holidays) in the period. The team is the consultants with timesheets on the project in that period, or in the latest closed month when Delivery has no timesheets for it yet."
+      }
+    }
+  ]
+}

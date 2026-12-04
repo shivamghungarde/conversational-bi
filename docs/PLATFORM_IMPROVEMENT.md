@@ -719,3 +719,95 @@ current project) and asked 12 questions, including follow-ups.
 - **Public holidays** aren't known, so 1 January counts as a working day.
 - **Rejected bookings** still count as leave. To exclude them, add a filter in the sidecar, or ask "approved leave".
 
+
+### Design: questions that need two sources (4 December 2026)
+
+Two questions from the leave-tracker work need two sources at once:
+
+- "Which people on leave in December were underutilized last month?" needs leave days from the tracker (a file) and
+  utilization from the Delivery timesheets (SQLite).
+- "What share of the Granite Cloud Migration team's capacity is lost to leave in January?" needs the team from Delivery
+  and leave days from the tracker.
+
+Before this change, the router sent each of them to one source. That source's rules couldn't read the other half, so
+the question went to the local model, which refused or answered wrongly.
+
+**1. A shared key is declared, not guessed.**
+- Links live in `semantic/links.json`, beside the semantic models. A link names two *sides* and how each side
+  identifies a person:
+  - **Delivery:** the model `professional_services`. It has no ID breakdown, so the link adds one,
+    `consultant_id = t.employee_id`, for joins only. The parser never sees it, so a "5" in a question can't be read
+    as consultant 5. The Delivery model's reviewed definitions don't change.
+  - **Leave tracker:** any connected model with an `employee_id` breakdown and a `days` measure. An uploaded file's
+    model is drafted, and its name comes from the file name, so the side is matched on structure.
+- The two sides write the key differently: `E0012` in the tracker and `12` in Delivery. The link says how to compare
+  them: `"normalize": "digits"` reads both as the number 12. Nothing else is inferred.
+- Each side also names a person-name breakdown. When the key matches and the names don't, the answer says so.
+- The link holds the demo definitions that the join answers need:
+  - *Underutilized* means utilization below 70%.
+  - *Capacity* means team members × working days (Monday to Friday) in the period.
+  - *Team* means the consultants with timesheets on the project.
+- A link has its own version and fingerprint, like a model, and a governance status. It is `demo` here.
+
+**2. The join runs in the app, after one governed query per source.**
+- Each side runs its own compiled, read-only query in its own snapshot, grouped by key and name. The query goes
+  through the same validation and health checks as a single-source answer.
+- The app joins the two results on the normalized key.
+- This works for any pair of SQLite, file cache and PostgreSQL sources, because neither database needs to reach the
+  other.
+- **Alternatives considered:**
+  - `ATTACH` the file cache to the Delivery SQLite connection. This only works when both sides are SQLite, and it
+    would mean one hand-written SQL statement across two models' tables. The model compiler only knows one model.
+  - Copy one side into the other's database. This writes to a source, and sources are read-only.
+- **Bounds:** each side returns at most 1,000 people. If either side has more, the answer is refused rather than
+  joined on a partial list. This is enough for the demo's 132 consultants. Filtering the second query by the first
+  side's keys would remove the bound, but it needs the key converted back into the other side's form. That is a later
+  step.
+
+**3. The router detects a two-source question before it scores sources** (`router.linked`).
+- For each link whose two sides are both connected, each side has *anchor* words:
+  - the synonyms of the measures the link uses (leave days on one side, utilization and capacity on the other);
+  - the words of the link's conditions ("underutilized", "on leave").
+  - A word both sides know, such as "people", is not an anchor.
+- A question with anchors from both sides is a two-source question. It is split where the second side's first anchor
+  starts. Each side's own rules parser reads its own part for the period and filters. So "in December" belongs to the
+  leave part, "last month" to the Delivery part, and "Granite Cloud Migration" to Delivery's project filter.
+- **Two question shapes are supported:**
+  - **people:** "which / who … X … Y". The answer lists the people on both sides who meet each side's condition.
+  - **share:** "share / percentage / proportion … capacity … leave". The answer is the team's leave days divided by
+    its capacity.
+- Any other question with anchors from both sides gets a plain refusal. The refusal says which shapes work. The
+  question is not passed to the local model, which can't join sources.
+- Questions with anchors from one side only are routed exactly as before.
+- Detection runs only in *Auto*. When the user has picked one source, the question stays with that source.
+
+**4. Answers stay labelled and governed.**
+- The answer type is `linked`. It names both sources, the link, its version and the key.
+- Status is the weaker of the two models and the link. The tracker is a draft, so the answer is labelled as one.
+- Every definition the answer used is in its notes: the threshold, the capacity rule, and the reference month for the
+  team.
+- The notes also list the people left out because the key matched on one side only, and names that differ between
+  the sources.
+- The open-month note applies to the Delivery part, as it does in a single-source answer.
+- "Show steps" lists both compiled statements, with no model-written SQL.
+- The question log records the answer under the link's ID.
+- A broken definition on either side refuses the answer, the same way a single source does.
+- Follow-ups and drill-down are not offered on a joined answer yet, because there is no single query to build on.
+
+**Smallest version built:** the one link above, the two shapes and the rules parser only. **Not built:** links
+between other models, a joined trend over time, follow-ups on a joined answer, or the local model reading a
+two-source question.
+
+**Rerun** against the synthetic tracker (216 bookings) and the demo database, with today set to 4 December 2026:
+- **People question:** 13 of the 68 people on leave in December had utilization below 70% in November. Each name is
+  listed with both figures.
+- **Share question:** leave takes 6.9% of the Granite Cloud Migration team's capacity in January 2027. That is 26 of
+  378 person-days: 18 people with November timesheets × 21 working days. The answer notes that the team comes from
+  November, and that 47 other people with January leave are not on the team.
+- Both are answered by the rules alone. "Utilization and leave by month" is refused, with the two supported shapes
+  as examples.
+
+**Tests:** `tests/test_cross_source.py` has 17 tests. Expected figures are computed straight from the demo database.
+The tests cover the two example questions, people left out on either side, names that differ, the status and
+labels, the question log, a broken definition, the refusal (the local model is never asked), routing for one-source
+and two-source questions, and link validation. Full suite: `Ran 306 tests`, `OK`. `ruff check .` is clean.

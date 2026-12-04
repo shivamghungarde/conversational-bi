@@ -2,13 +2,16 @@
 
 Each source's own semantic model scores the question (how many of its
 measures, breakdowns, values and periods the question mentions). Follow-ups
-stay with the source that answered the previous question. When two sources
+stay with the source that answered the previous question. A question that needs two sources joined by a declared
+link (semantic/links.json) is found first, by `linked`, and answered by bi/crosssource.py. When two sources
 fit about equally well, the user is asked which one to use; nothing is guessed.
 """
 from __future__ import annotations
 
 import datetime as dt
 
+from .crosssource import Plan, find_words
+from .parser import normalize
 from .semantic import SemanticQuery
 
 TIE_MARGIN = 0.75
@@ -57,3 +60,17 @@ def route(engines: list, question: str, context: dict | None, context_dataset: s
                          "clarification": {"dataset": e.id}} for e in tied],
         }
     return best, None
+
+
+def linked(links: list, engines: list, question: str) -> Plan | None:
+    """A Plan when the question needs both sides of a declared link: it uses words only one side knows ("leave" for
+    the tracker, "underutilized" or "capacity" for Delivery) from each side. Words both sides know don't count."""
+    text = normalize(question)
+    for link in links:
+        connected = link.connect(engines)
+        if not connected:
+            continue
+        hits = {side: find_words(text, link.words[side]) for side in connected}
+        if all(hits.values()):
+            return Plan(link, connected, text, hits)
+    return None
