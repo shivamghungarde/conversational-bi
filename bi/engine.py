@@ -299,12 +299,14 @@ class Engine:
         q, engine, notes = interp.query, "rules", list(interp.notes)
         steps = []
 
-        if interp.confidence < CONFIDENT and self.llm.available and not clarifications and not interp.ambiguities:
+        if self.llm.available and self._rules_cannot_answer(interp, clarifications):
             try:
                 llm_q, message = self.llm.interpret(question, ctx, today=today)
                 if llm_q is None:
                     _step(steps, "Read the question", "The built-in rules and the on-prem language model "
-                                                      "couldn't match it to the semantic model")
+                                                      "couldn't express it with the governed definitions")
+                    if self.llm.sql_fallback:  # the model writes a guarded query; the answer is marked Unverified
+                        return self._fallback(question, message, today, started, steps)
                     return self._not_covered(question, message, started, steps)
                 q, engine, notes = llm_q, "local-llm", []
                 interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
@@ -312,7 +314,7 @@ class Engine:
                 notes.append(f"The local language model was unavailable ({type(exc).__name__}); "
                              f"used the built-in interpreter.")
 
-        if interp.confidence == 0 and engine == "rules" and not clarifications:
+        if interp.confidence == 0 and engine == "rules" and not clarifications and not self._real_choice(interp):
             _step(steps, "Read the question", "The built-in rules couldn't match it to the semantic model")
             return self._not_covered(
                 question,
@@ -487,8 +489,12 @@ class Engine:
         tomorrow = (today + dt.timedelta(days=1)).isoformat()
         draft = self._draft_option()
         if kind == "constraint":
-            return {"ok": True, "type": "clarify", "question": question,
-                    "prompt": "What do you mean by ‘" + amb["term"] + "’? I cannot apply that condition safely. Please rephrase using a known measure, period and group.",
+            words = (amb["term"] or "").split()
+            quoted = ", ".join(f"‘{w}’" for w in words[:6]) + (" and more" if len(words) > 6 else "")
+            prompt = (f"I couldn't apply {quoted} to the data, so I haven't answered rather than leave "
+                      f"{'it' if len(words) == 1 else 'them'} out. Please rephrase using a known measure, period "
+                      "and group.")
+            return {"ok": True, "type": "clarify", "question": question, "prompt": prompt,
                     "options": draft, "ambiguity": kind, "elapsed_ms": _ms(started)}
         if kind == "metric":
             opts = [{"label": self.model.metrics[m]["label"], "clarification": {"metric": m},
@@ -564,6 +570,23 @@ class Engine:
         names = [self.model.spec["base_table"]] + [j["table"] for j in self.model.joins.values()]
         return {sqlguard._bare(n) for n in names}
 
+    @staticmethod
+    def _rules_cannot_answer(interp, clarifications) -> bool:
+        """Hand the question to the language model when the rules can't read it: no confident reading, words
+        they couldn't apply, or no measure found. A real choice the user should make (which of two measures a
+        vague word means, which of two values) is still asked, not guessed."""
+        if clarifications:
+            return False
+        if interp.confidence < CONFIDENT and not interp.ambiguities:
+            return True
+        return any(a["kind"] == "constraint" or (a["kind"] == "metric" and not a.get("term"))
+                   for a in interp.ambiguities)
+
+    @staticmethod
+    def _real_choice(interp) -> bool:
+        """A vague word with several governed meanings ("performance"): ask which one, even if nothing else matched."""
+        return any(a["kind"] == "metric" and a.get("term") for a in interp.ambiguities)
+
     def _draft_option(self) -> list:
         """The explicit opt-in to a drafted query, offered only when BI_SQL_FALLBACK=1 and a local model is set."""
         if not (self.llm.available and self.llm.sql_fallback):
@@ -573,8 +596,8 @@ class Engine:
                  "clarification": {"draft": True}}]
 
     def _not_covered(self, question: str, message: str, started: float, steps: list) -> dict:
-        """The governed definitions can't answer. Never run a drafted query on our own: refuse, and offer the
-        draft as a choice only where it has been switched on."""
+        """The governed definitions can't answer and the model couldn't read it either (none configured, or it
+        failed): refuse, offering the draft as a choice where drafting is switched on."""
         draft = self._draft_option()
         if not draft:
             return self._unanswerable(question, message, started, steps)
@@ -601,9 +624,27 @@ class Engine:
             return self._unanswerable(question, message, started, steps)
         _step(steps, "Asked the on-prem model for SQL", "It saw table and column names only, never data rows")
         try:
-            checked = sqlguard.check(sql, allowed)
-            ran = time.perf_counter()
-            result = sqlguard.execute(self.source, checked, allowed)
+            try:
+                checked, ran, result = self._run_draft(sql, allowed)
+            except Exception as exc:  # blocked or didn't run: give the model one chance to correct it
+                if timed_out(exc):
+                    raise
+                error = str(exc) or type(exc).__name__  # goes only to the on-prem model
+                missing = error.rsplit(":", 1)[-1].strip().strip('"').lower() if "no such column" in error else ""
+                for m in self.model.metrics.values():  # the usual small-model slip: a measure used as a column
+                    if missing in (m["name"].lower(), m["label"].lower()):
+                        error += f". {m['label']} is not a column: write its expression {m['sql']}"
+                try:
+                    retry, retry_note = self.llm.draft_sql(question, schema_text, self.source.dialect.name, today,
+                                                           failed=(sql, error))
+                except Exception:  # the model went away mid-repair: report the first draft's problem
+                    retry = None
+                if retry is None:
+                    raise exc
+                _step(steps, "Asked the on-prem model to correct its SQL", "The first draft " + (
+                    "was blocked" if isinstance(exc, sqlguard.Rejected) else "didn't run") + f": {error[:120]}")
+                sql, note = retry, retry_note or note
+                checked, ran, result = self._run_draft(sql, allowed)
         except sqlguard.Rejected as exc:
             _step(steps, "Blocked the drafted SQL", str(exc)[:1].upper() + str(exc)[1:])
             out = self._unanswerable(question, f"{message} The on-prem model drafted a query, but it was blocked "
@@ -624,7 +665,7 @@ class Engine:
         columns = [{"name": c, "label": c.replace("_", " ").capitalize(),
                     "role": "metric" if rows and all(isinstance(r[c], (int, float)) and not isinstance(r[c], bool)
                                                      for r in rows if r[c] is not None)
-                    and any(r[c] is not None for r in rows) else "text", "format": "number"}
+                    and any(r[c] is not None for r in rows) else "text", "format": "raw"}
                    for c in result["columns"]]
         answer = (f"The governed definitions don't cover this, so the on-prem model wrote a query. "
                   f"It returned {_plural(len(rows), 'row')}. Check it before relying on it.")
@@ -643,6 +684,11 @@ class Engine:
         self._log(out)
         return out
 
+    def _run_draft(self, sql: str, allowed: set) -> tuple:
+        checked = sqlguard.check(sql, allowed)
+        ran = time.perf_counter()
+        return checked, ran, sqlguard.execute(self.source, checked, allowed)
+
     def _schema_for_llm(self, allowed: set) -> str:
         lines = ["Tables:"]
         for table in sorted(allowed):
@@ -651,8 +697,9 @@ class Engine:
         alias = {self.model.spec["base_alias"]: sqlguard._bare(self.model.spec["base_table"])}
         alias.update({j["alias"]: sqlguard._bare(j["table"]) for j in self.model.joins.values()})
         lines.append("  aliases: " + ", ".join(f"{a} = {t}" for a, t in alias.items()))
+        lines.append("  Each is an SQL expression to copy into the query, not a column:")
         for m in self.model.metrics.values():
-            lines.append(f"- {m['label']}: {m['sql']}")
+            lines.append(f"- {m['label']} = {m['sql']}")
         return "\n".join(lines)
 
     def _definitions(self) -> dict:

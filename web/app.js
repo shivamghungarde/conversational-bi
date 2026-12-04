@@ -53,6 +53,10 @@ function fmt(v, kind) {
     if (a >= 1e4) return `${sign}${symbol}${(a / 1e3).toFixed(1)}K`;
     return `${sign}${symbol}${a.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
+  // Drafted (unverified) results have no governed unit: keep enough digits to check a value against a threshold.
+  if (kind === "raw" && typeof v === "number" && Math.abs(v) < 100) {
+    return v.toLocaleString(undefined, { maximumSignificantDigits: 4 });
+  }
   if (typeof v === "number") return v.toLocaleString(undefined, { maximumFractionDigits: 1 });
   return String(v);
 }

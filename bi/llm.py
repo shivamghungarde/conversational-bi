@@ -14,8 +14,8 @@ names. That SQL is untrusted, checked by bi/sqlguard.py, run read-only, and labe
 Off unless configured:
   BI_LOCAL_LLM_URL     e.g. http://localhost:11434   (Ollama) or http://10.0.0.5:8000 (vLLM)
   BI_LOCAL_LLM_MODEL   e.g. llama3.1:8b-instruct
-  BI_SQL_FALLBACK      0 (default): never draft SQL. 1 offers a guarded, unverified draft as an explicit choice
-                       when the semantic model can't answer; it never runs without that choice
+  BI_SQL_FALLBACK      1 (default): when neither the rules nor the model's governed reading can answer, the model
+                       drafts one guarded SELECT and the answer is marked Unverified. 0 turns drafting off
 """
 from __future__ import annotations
 
@@ -28,7 +28,11 @@ import urllib.request
 import http.client
 from urllib.parse import urlparse
 
+from .parser import parse_time
 from .semantic import GRAINS, SemanticModel, SemanticQuery
+
+# Local models can take a few seconds per reading; set BI_LOCAL_LLM_TIMEOUT for slower hardware.
+TIMEOUT_SECONDS = float(os.environ.get("BI_LOCAL_LLM_TIMEOUT", "30"))
 
 
 def _addresses(url):
@@ -85,14 +89,16 @@ def _schema(model: SemanticModel) -> dict:
         "type": "object",
         "properties": {
             "answerable": {"type": "boolean"},
-            "reason": {"type": "string"},
-            "metrics": {"type": "array", "items": {"type": "string", "enum": list(model.metrics)}},
-            "dimensions": {"type": "array", "items": {"type": "string", "enum": dims}},
-            "filters": {"type": "array", "items": {
+            "reason": {"type": "string", "maxLength": 300},
+            # Bounded, so constrained decoding can't run a small model on until it hits its token limit.
+            "metrics": {"type": "array", "maxItems": 3, "items": {"type": "string", "enum": list(model.metrics)}},
+            "dimensions": {"type": "array", "maxItems": 3, "items": {"type": "string", "enum": dims}},
+            "filters": {"type": "array", "maxItems": 6, "items": {
                 "type": "object",
                 "properties": {"dimension": {"type": "string", "enum": dims},
                                "op": {"type": "string", "enum": ["in", "not_in"]},
-                               "values": {"type": "array", "items": {"type": "string"}}},
+                               "values": {"type": "array", "minItems": 1, "maxItems": 20,
+                                          "items": {"type": "string"}}},
                 "required": ["dimension", "op", "values"]}},
             "time_range": nullable({"type": "object",
                                     "properties": {"start": {"type": "string"}, "end": {"type": "string"},
@@ -105,8 +111,8 @@ def _schema(model: SemanticModel) -> dict:
             "limit": nullable({"type": "integer"}),
             "rank_dimension": nullable({"type": "string", "enum": dims}),
         },
-        "required": ["answerable", "metrics", "dimensions", "filters", "time_range", "time_grain", "compare",
-                     "explain"],
+        # Only what every answer needs: a required field is one a small model feels it must fill in.
+        "required": ["answerable", "reason", "metrics", "dimensions"],
     }
 
 
@@ -117,6 +123,24 @@ def _system(model: SemanticModel, dimension_values: dict) -> str:
         "relative to the 'Today' line. Set explain=true for 'why'/'what drove' questions.",
         "For 'top N <group> ... by <other groups>', set limit=N and rank_dimension to the ranked group.",
         "If the question can't be answered with this model, set answerable=false and give a short reason.",
+        "Never drop part of the question: if it has a condition this JSON can't express (for example a threshold",
+        "on a measure per person or group, such as 'people below 70% utilization'), set answerable=false.",
+        "Words such as underutilized, overbooked, underperforming or at risk are thresholds per person or group:",
+        "set answerable=false for them rather than answer the measure without the threshold.",
+        "Only add a filter when the question names that value. Leave out any field the question doesn't ask for.",
+        "When a 'Period' line is given, use exactly that time_range.",
+        "Examples (Today: 2026-12-04):",
+        'Q: revenue by practice last quarter  [Period: Last quarter = 2026-07-01 to 2026-10-01]',
+        'A: {"answerable": true, "reason": "", "metrics": ["<a revenue metric>"], "dimensions": ["<a group>"], '
+        '"time_range": {"start": "2026-07-01", "end": "2026-10-01", "label": "Last quarter"}}',
+        'Q: how many people were underperforming last month and why?',
+        'A: {"answerable": false, "reason": "\'Underperforming\' means a threshold on a measure per person, which '
+        'this query format can\'t express.", "metrics": [], "dimensions": []}',
+        'Q: which people were below 60% of target in October?',
+        'A: {"answerable": false, "reason": "Needs a threshold on a measure per person, which this query format '
+        'can\'t express.", "metrics": [], "dimensions": []}',
+        "Q: what's the office wifi password?",
+        'A: {"answerable": false, "reason": "Not in the data.", "metrics": [], "dimensions": []}',
         f"Model: {model.label}. Metrics:",
     ]
     lines += [f"- {m['name']}: {m['label']}. {m.get('description', '')}" for m in model.metrics.values()]
@@ -132,9 +156,9 @@ class LocalInterpreter:
         self.model = model
         self.url = os.environ.get("BI_LOCAL_LLM_URL", "").rstrip("/")
         self.model_name = os.environ.get("BI_LOCAL_LLM_MODEL", "")
-        # Guarded SQL fallback for questions the semantic model can't answer: off unless explicitly switched on,
-        # and even then it only runs when the user picks it.
-        self.sql_fallback = os.environ.get("BI_SQL_FALLBACK", "0") == "1"
+        # Guarded SQL fallback for questions the governed definitions can't express. Only ever used when a local
+        # model is configured; the answer is always marked Unverified.
+        self.sql_fallback = os.environ.get("BI_SQL_FALLBACK", "1") == "1"
         self.error = None
         if self.url and not is_on_premises(self.url):
             self.error = f"BI_LOCAL_LLM_URL {self.url} is not on a private network; refusing to send questions there."
@@ -151,6 +175,9 @@ class LocalInterpreter:
         """Return (SemanticQuery | None, message). None means 'not answerable'."""
         today = today or dt.date.today()
         user = f"Today: {today.isoformat()}\n"
+        period, _ = parse_time(question.lower(), today)
+        if period is not None:  # dates are the rules' strength: work them out here rather than ask the model
+            user += f"Period: {period.label} = {period.start} to {period.end}\n"
         if context is not None:
             user += f"Previous query: {json.dumps(context.to_dict())}\n"
         user += f"Question: {question}"
@@ -158,29 +185,50 @@ class LocalInterpreter:
         if not data.pop("answerable", True):
             return None, data.get("reason") or "That isn't something the data model covers yet."
         data.pop("reason", None)
-        return SemanticQuery.from_dict(data), ""
+        query = SemanticQuery.from_dict(data)
+        if period is not None:
+            query.time_range = period
+        return query, ""
 
     # ---- guarded SQL fallback ------------------------------------------------
 
-    def draft_sql(self, question: str, schema_text: str, dialect: str, today: dt.date | None = None) -> tuple:
+    def draft_sql(self, question: str, schema_text: str, dialect: str, today: dt.date | None = None,
+                  failed: tuple | None = None) -> tuple:
         """Ask the local model for one read-only SELECT. Returns (sql | None, note).
 
         The model sees table and column names plus the governed metric definitions, never data rows.
-        Whatever it returns is untrusted: sqlguard checks it before anything runs.
+        Whatever it returns is untrusted: sqlguard checks it before anything runs. ``failed`` is (sql, error) from
+        an earlier draft that was blocked or didn't run, so the model can correct it once.
         """
         today = today or dt.date.today()
         system = "\n".join([
             f"Write one read-only {'PostgreSQL' if dialect == 'postgres' else 'SQLite'} SELECT statement that answers",
             "the business question using only the tables and columns below. No comments, no semicolons,",
-            "no data changes. Prefer the governed definitions when a measure matches one. Keep results small:",
-            "aggregate, and use LIMIT for rankings. If the question can't be answered from these tables,",
+            "no data changes. Prefer the governed definitions when a measure matches one. Keep results small by",
+            "aggregating. Use LIMIT only when the question asks for a top or bottom N; never cut a 'how many' or",
+            "'which' list short (the app caps rows itself). If the question can't be answered from these tables,",
             "set answerable=false. 'note' is one plain sentence describing what the query computes.",
+            "Dates: compare with quoted 'YYYY-MM-DD' strings as column >= 'start' AND column < 'end'.",
+            "A threshold per person or group (for example 'underutilized', 'below 70%'): GROUP BY that person or group,",
+            "compute the measure with its governed definition, and filter it in HAVING. If the question gives no",
+            "threshold, pick a sensible one, use it in HAVING and state it in 'note'. For 'how many', list the",
+            "matching people or groups with their measure rather than only a count, so the answer can be checked.",
+            "Measure names and labels are not columns: write the definition's expression itself, in SELECT and again",
+            "in HAVING (for example HAVING SUM(t.a) * 1.0 / NULLIF(SUM(t.b), 0) < 0.7).",
             schema_text,
         ])
         schema = {"type": "object", "properties": {"answerable": {"type": "boolean"}, "sql": {"type": "string"},
                                                    "note": {"type": "string"}},
                   "required": ["answerable", "sql", "note"]}
-        data = self._chat(system, f"Today: {today.isoformat()}\nQuestion: {question}", "sql_draft", schema)
+        user = f"Today: {today.isoformat()}\n"
+        period, _ = parse_time(question.lower(), today)
+        if period is not None:
+            user += f"Period: {period.label} = {period.start} (inclusive) to {period.end} (exclusive)\n"
+        user += f"Question: {question}"
+        if failed is not None:
+            user += (f"\nYour previous query didn't work.\nQuery: {failed[0][:2000]}\nError: {failed[1][:300]}\n"
+                     "Return a corrected query.")
+        data = self._chat(system, user, "sql_draft", schema)
         if not data.get("answerable", True) or not str(data.get("sql") or "").strip():
             return None, str(data.get("note") or "")
         return str(data["sql"]), str(data.get("note") or "")[:300]
@@ -198,7 +246,7 @@ class LocalInterpreter:
         req = urllib.request.Request(f"{self.url}/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _HTTPHandler(), _HTTPSHandler(), _NoRedirect())
-        with opener.open(req, timeout=15) as resp:
+        with opener.open(req, timeout=TIMEOUT_SECONDS) as resp:
             raw = resp.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise ValueError("LLM response exceeds its size limit.")

@@ -493,3 +493,79 @@ those recommendations implemented for the local demo. It does not close their ac
 
 **Exit gate (Phase 10): the platform remains a local, synthetic-data demo.** There is no approved scope change and no
 claim of enterprise readiness, model quality, production capacity, or GDPR or EU AI Act compliance.
+
+## Owner decision: language model when the rules can't answer (4 December 2026)
+
+The owner directed: **"The tool should go to LLM if it cannot answer… it should be able to interpret natural
+language in any case."** This revises the Phase 1 default.
+
+**Trigger.** The question "How many people were underutilized last month? What's the reason, how can such
+instances be avoided?" got a clarifying prompt with run-together words: "‘underutilized such instances avoided’".
+Two causes:
+
+- No local model was configured on the machine, so there was nothing to fall back to.
+- The code only asked the model when the rules found *no* ambiguity, and this question raised one.
+
+**Behaviour now, when a local model is configured** (`bi/engine.py` `_rules_cannot_answer`):
+
+- If the rules have no confident reading, find words they can't apply, or find no measure, the question goes to the
+  model.
+- The model first produces a governed `SemanticQuery`, validated and compiled like any other answer (Phase 5).
+- If the governed definitions can't express the question, the model drafts one guarded SELECT. That is now automatic.
+  `BI_SQL_FALLBACK` defaults to `1`; `0` turns it off. The answer keeps `verified: false`, the Unverified label and
+  the note on what its limits do and don't prove.
+- The model's prompt now tells it never to drop part of a question. If a condition can't be expressed (for example
+  a threshold per person), it must say so, which leads to a draft rather than a silent approximation.
+- A genuine choice, such as which governed meaning of "performance", is still asked and never guessed, with the draft
+  offered as one of the options. This also applies when nothing else matched (`_real_choice`).
+- If the model is unavailable, the rules' answer or question stands, with a note.
+
+**Behaviour without a model:** unchanged, except that the clarifying prompt now quotes each word it couldn't apply
+separately.
+
+**Tests:** `tests/test_fallback.py`:
+
+- unreadable questions go to the model's governed reading, then to a draft
+- the governed reading is used when it can express the question
+- a model outage falls back to the rules
+- real choices are still asked
+- `BI_SQL_FALLBACK=0` stops every path to a draft
+
+`tests/test_governed_path.py` covers the readable prompt without a model. Full suite: `Ran 233 tests`, `OK`; UI
+checks 25, ruff passes.
+
+**Residual risk** (as recorded in Phase 1): a drafted answer is not checked against the governed definitions. Its
+database work is bounded by the 10-second deadline, not by a cost budget. It is labelled Unverified and limited to
+the synthetic demo. No model is installed on this machine yet, and choosing one is the owner's decision.
+
+### Follow-up: a real local model (4 December 2026)
+
+The owner approved installing Ollama 0.40.21 and `llama3.1:8b` on this machine (Apple M5, 16 GB). Asking the
+underutilization question through the engine against that model showed four problems the stand-in server could not:
+
+| Seen with the real model | Change |
+|---|---|
+| Constrained decoding made the model fill in every array and field until it hit its 768-token limit (cut-off JSON, about 33 s) | The reading schema bounds every array (`maxItems`) and requires only `answerable`, `reason`, `metrics`, `dimensions` |
+| Invented filters and wrong periods ("last quarter" as the last 90 days) | The rules work out the period (`parse_time`), give it to the model and keep it; the prompt has three short examples |
+| "Underutilized" was read as plain utilization, so the threshold was silently dropped | The prompt names threshold words and says to decline them, so the question goes to a draft |
+| Drafts that used a measure's label as a column; the corrected draft then hit the snapshot's deadline, already spent while waiting for the model | One correction: a blocked or failing draft goes back to the model once, with the error (and, for a measure used as a column, its expression), then through the same guard. Each drafted statement gets its own deadline (`sqlguard.execute`). The model wait is `BI_LOCAL_LLM_TIMEOUT` (default 30 s, was a fixed 15 s) |
+
+The UI also showed 0.68 as "0.7" in drafted results, which hid that a value was below a 0.7 threshold. Drafted
+columns now keep four significant digits.
+
+**Manual result** (synthetic data, one machine, not a benchmark or a regression test): the question returns an
+Unverified draft listing 25 people below 70% utilization in November 2026. That matches an independent count on the
+same data, and the threshold the model chose is stated in its note. The "why" and "how to avoid" parts are not
+answered by a draft. Readings took about 3–6 s and drafts about 8–16 s. In a manual run, "data folks … from banks"
+lost its filters, so a small model can still misread a question: the answer shows its reading, and drafts stay
+Unverified.
+
+**Tests:** `tests/test_fallback.py` covers:
+
+- the correction: once only, and re-checked
+- the measure-as-column hint
+- a slow model not spending the draft's deadline (fails without the `sqlguard` change)
+- the period hint and its override
+- the bounded schema and minimal readings
+
+`tests/test_ui.cjs` covers draft precision. Full suite: `Ran 241 tests`, `OK`; UI checks 26, ruff passes.

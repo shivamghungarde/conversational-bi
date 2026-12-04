@@ -123,9 +123,9 @@ class _Stub:
     model_name = "stub"
     sql = None
 
-    def draft_sql(self, question, schema_text, dialect, today=None):
-        self.schema_text, self.dialect = schema_text, dialect
-        return self.sql, "Stub draft."
+    def draft_sql(self, question, schema_text, dialect, today=None, failed=None):
+        self.schema_text, self.dialect, self.failed = schema_text, dialect, failed
+        return self.sql, "Stub draft."  # the same SQL again when asked to correct it
 
 
 @requires_postgres
