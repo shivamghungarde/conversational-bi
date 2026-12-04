@@ -36,6 +36,7 @@ class FakeLocalModel(HTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.sql = SHIP_DAYS
         self.semantic = None  # what the governed reading returns (None: "can't express it")
+        self.measure = None  # what the draft says the question measures (None: left out)
         self.requests = []
 
     @property
@@ -50,6 +51,8 @@ class _Handler(BaseHTTPRequestHandler):
         if body["response_format"]["json_schema"]["name"] == "sql_draft":
             sql = self.server.sql.pop(0) if isinstance(self.server.sql, list) else self.server.sql
             content = {"answerable": sql is not None, "sql": sql or "", "note": "Average days from order to ship."}
+            if self.server.measure is not None:
+                content["measure"] = self.server.measure
         elif self.server.semantic is not None and getattr(self.server, "semantic_minimal", False):
             content = dict({"answerable": True, "reason": ""}, **self.server.semantic)  # optional fields left out
         elif self.server.semantic is not None:
@@ -127,6 +130,7 @@ class FallbackTestCase(unittest.TestCase):
         self.llm.sql = SHIP_DAYS
         self.llm.semantic = None
         self.llm.semantic_minimal = False
+        self.llm.measure = None
         self.llm.requests.clear()
 
     def calls(self):
@@ -263,6 +267,29 @@ class FallbackTests(FallbackTestCase):
         with patch("bi.sources.time.monotonic", side_effect=lambda: now[0]), patch.object(llm, "draft_sql", slow):
             res = self.draft()
         self.assertEqual(res.get("type"), "draft", res.get("steps"))
+
+    def test_a_measure_the_data_does_not_have_is_refused_not_substituted(self):
+        self.llm.measure = "customer satisfaction"  # the model would answer with some other measure in its place
+        res = self.draft("What is our customer satisfaction score?")
+        self.assertFalse(res["ok"])
+        self.assertNotIn("rows", res)
+        self.assertIn("nothing that measures satisfaction", res["error"])
+        self.assertIn("Never answer with a different measure", json.dumps(self.drafts()[0]))
+        self.llm.measure = "average shipping delay"  # measured from the ship and order dates: allowed
+        self.assertEqual(self.draft()["type"], "draft")
+
+    def test_follow_ups_the_rules_read_do_not_go_to_the_model(self):
+        first = self.ask("Sales by region in 2021")
+        self.assertEqual(first["engine"], "rules")
+        for question in ("Only for Technology", "What about 2020?", "Compare with the previous year"):
+            with self.subTest(question=question):
+                self.llm.requests.clear()
+                res = self.ask(question, context=first["query"])
+                self.assertEqual((res["engine"], self.calls()), ("rules", []))
+                self.assertEqual(res["query"]["dimensions"], ["region"])  # the previous breakdown is kept
+        self.llm.requests.clear()
+        self.ask("and zxqv", context=first["query"])  # a follow-up with words the rules can't place still goes
+        self.assertIn("semantic_query", self.calls())
 
     def test_model_refusal_and_row_cap(self):
         self.llm.sql = None

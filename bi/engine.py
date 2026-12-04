@@ -315,7 +315,8 @@ class Engine:
                 notes.append(f"The local language model was unavailable ({type(exc).__name__}); "
                              f"used the built-in interpreter.")
 
-        if interp.confidence == 0 and engine == "rules" and not clarifications and not self._real_choice(interp):
+        if (interp.confidence == 0 and engine == "rules" and not clarifications and not self._real_choice(interp)
+                and not (interp.follow_up and not interp.unread)):  # "compare with the previous month" builds on it
             _step(steps, "Read the question", "The built-in rules couldn't match it to the semantic model")
             return self._not_covered(
                 question,
@@ -579,9 +580,13 @@ class Engine:
     @staticmethod
     def _rules_cannot_answer(interp, clarifications) -> bool:
         """Hand the question to the language model when the rules can't read it: no confident reading, words
-        they couldn't apply, or no measure found. A real choice the user should make (which of two measures a
+        they couldn't apply, or no measure found. A follow-up the rules read in full stays with them. A real choice the user should make (which of two measures a
         vague word means, which of two values) is still asked, not guessed."""
         if clarifications:
+            return False
+        if interp.follow_up and not interp.ambiguities and not interp.unread:
+            # "Only for directors", "what about last quarter?": short, so the score is low, but every word was
+            # applied on top of the previous question. The rules keep its context; a model may not.
             return False
         if interp.confidence < CONFIDENT and not interp.ambiguities:
             return True
@@ -626,8 +631,9 @@ class Engine:
             _step(steps, "Asked the on-prem model for SQL", f"It was unavailable ({type(exc).__name__})")
             return self._unanswerable(question, message, started, steps)
         if sql is None:
-            _step(steps, "Asked the on-prem model for SQL", "It said these tables can't answer the question")
-            return self._unanswerable(question, message, started, steps)
+            _step(steps, "Asked the on-prem model for SQL",
+                  "It said these tables can't answer the question" + (f": {note}" if note else ""))
+            return self._unanswerable(question, f"{message} {note}".strip() if note else message, started, steps)
         _step(steps, "Asked the on-prem model for SQL", "It saw table and column names only, never data rows")
         try:
             try:

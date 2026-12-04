@@ -593,3 +593,31 @@ Neither the query nor the model was at fault.
 - Full suite: `Ran 250 tests`, `OK`; UI checks 26, ruff passes.
 
 **Not done:** an adjustments log for corrections to closed months, and a data version recorded with each answer and export. A real system would also need an agreed close date (a few working days after month end) rather than the first day of the next month.
+
+### Follow-up: a conversation test (4 December 2026)
+
+I ran an 11-question conversation in the app with `llama3.1:8b`, each question building on the last. 4 answers were wrong or misleading:
+
+1. **Follow-ups the rules had read correctly were sent to the model, which lost the context.** "Only for directors" came back by grade with no filter, and "What about last quarter?" lost its top 5. The cause: a short follow-up scores low because inherited context doesn't count, and the routing rule added earlier today sent every low score to the model.
+   - Fix: a follow-up the rules read in full (no unread words, nothing to ask) stays with them.
+   - The same applies to the no-model refusal, so "Compare with the previous month" works without a model too.
+2. **People within a group weren't understood**, by the rules or the model. Examples: "Which of them had the lowest utilization?" after filtering to directors, and "Show the 5 directors with the lowest utilization".
+   - Fix: the rules rank the counted entity (consultants, or customers in Superstore) inside the filtered group. "N directors" uses that limit, and "which of them" refers to the groups on screen or, if there are none, the people in the filtered group.
+   - "Who …" means the people, when a model has only one kind.
+3. **A measure the data doesn't have was answered with another one.** "Employee satisfaction" came back as per-person utilization.
+   - Fix: the draft names the measure the question asks for, and the prompt says to decline rather than substitute.
+   - `bi/llm.unknown_measure` then refuses the draft when no column or governed definition matches that measure's words (counted things such as "employee" are set aside).
+   - The check is coarse on purpose. It stops satisfaction, attrition, NPS and CSAT, and still allows "shipping delay" and "underutilized".
+
+**Rerun in the app:**
+- All 9 governed questions were read by the rules, at 13–28 ms each.
+- "Which of them" listed the 11 directors, lowest first, and the top 5 was kept.
+- The underutilized draft still returned 27.
+- The satisfaction question was declined.
+
+**Still open:** a question that isn't a follow-up and names no period uses all data. In the run, "Show the 5 directors with the lowest utilization" asked after a "last month" conversation answered over all data. The answer says so ("across all available data") and carries the open-month note.
+
+**Tests:**
+- `tests/test_follow_ups.py`: 5 conversation tests with the rules alone.
+- `tests/test_fallback.py`: follow-ups make no model call, and an absent measure is refused while a derived one is allowed.
+- Full suite: `Ran 257 tests`, `OK`; UI checks 26, ruff passes.

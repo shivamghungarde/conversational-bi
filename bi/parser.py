@@ -32,6 +32,8 @@ DOWN_WORDS = re.compile(r"\b(drop|dropped|fall|fell|decline|declined|decrease|de
                         r"worse|slump|slumped|shrink|shrank|lost|reduce|reduced)\b")
 UP_WORDS = re.compile(r"\b(rise|rose|increase|increased|grow|grew|up|jump|jumped|higher|better|improve|"
                       r"improved|gain|gained|spike|spiked)\b")
+RANK_LOW = r"\b(?:lowest|least|worst|bottom|smallest|weakest|fewest)\b"
+RANK_HIGH = r"\b(?:highest|most|best|top|largest|biggest|strongest)\b"
 VAGUE_TIME = re.compile(r"\b(recently|recent|lately|of late|these days|nowadays)\b")
 
 
@@ -44,6 +46,7 @@ class Interpretation:
     matched: dict = field(default_factory=dict)
     ambiguities: list = field(default_factory=list)  # each: {"kind", "term"?, "options"}
     claimed_direction: str | None = None              # "up"/"down" if the question asserts one
+    unread: list = field(default_factory=list)       # words the rules couldn't place
 
 
 def normalize(text: str) -> str:
@@ -361,6 +364,7 @@ class RuleParser:
 
         # 6. filters from known dimension values ("India", "excluding Strategy")
         filters: dict = {}
+        value_hits = []  # (the words matched, dimension) for single-meaning values: "directors" -> grade
         resolved = {r["term"]: r for r in clar.get("values", [])}
         for term, candidates, rx in self.value_terms:
             m = rx.search(text)
@@ -376,9 +380,29 @@ class RuleParser:
                     continue
             dim, value = candidates[0]
             op = "not_in" if m.group(1) else "in"
+            if op == "in":
+                value_hits.append((m.group(0)[len(m.group(1) or ""):].strip(), dim))
             f = filters.setdefault((dim, op), Filter(dim, op, []))
             if value not in f.values:
                 f.values.append(value)
+
+        # 6c. People within a group: "the 5 directors with the lowest utilization" ranks consultants who are
+        # directors; "which of them had the lowest" ranks the people (or groups) the previous answer was about.
+        people = None
+        if re.search(RANK_LOW + "|" + RANK_HIGH, before):
+            direction = "asc" if re.search(RANK_LOW, before) else "desc"
+            for words, dim in value_hits:
+                n = re.search(rf"\b(\d+|{'|'.join(NUMBER_WORDS)})\s+{re.escape(words)}\b", before)
+                entity = self._entity_of(dim)
+                if n and entity and not limit:
+                    limit, order_dir, people = _num(n.group(1)), direction, entity
+                    text = re.sub(rf"\b{re.escape(n.group(1))}\b", " ", text, count=1)
+                    score += 0.5
+                    break
+            them = re.search(r"\b(?:which|who)\s+(?:of\s+(?:them|those|these)|ones)\b|\bwho\b", text)
+            if not people and them:
+                people, order_dir, wants_rank = "them", direction, True
+                consume(them.group(0))
 
         # 6b. "among consultants in India": "among" introduces who is counted. Its noun becomes a breakdown only
         # when nothing else is ("revenue among regions" still means by region).
@@ -402,12 +426,15 @@ class RuleParser:
                 score += 1
         if population and set(dims) - population:
             dims = [d for d in dims if d not in population]
+        if people and people != "them" and people not in dims:
+            dims.insert(0, people)
         if clar.get("dimension"):
             dims = [clar["dimension"]]
 
         # 8. assemble, with follow-up merging
         is_follow_up = context is not None and bool(context.metrics) and (
-            lowered.startswith(FOLLOW_UP_CUES) or (not metrics and score > 0 and len(lowered.split()) <= 6)
+            lowered.startswith(FOLLOW_UP_CUES) or people == "them"
+            or (not metrics and score > 0 and len(lowered.split()) <= 6)
         ) and not any(a["kind"] == "metric" for a in ambiguities)
         if is_follow_up:
             q = copy.deepcopy(context)
@@ -430,7 +457,13 @@ class RuleParser:
                 q.filters = [x for x in q.filters if x.dimension != f.dimension] + [f]
             if limit:
                 q.limit, q.order_dir = limit, order_dir
+            if people == "them" and not dims:
+                # "Which of them": the groups already shown, or else the people inside the filtered group
+                q.dimensions = q.dimensions or [e for e in (self._entity_of(f.dimension) for f in q.filters) if e][:1]
         else:
+            if people == "them" and not dims:  # "who had the lowest ..." with nothing to refer back to
+                entities = self._entities()
+                dims = entities[:1] if len(entities) == 1 else dims
             q = SemanticQuery(
                 metrics=metrics,
                 dimensions=dims,
@@ -480,7 +513,18 @@ class RuleParser:
         if (not metrics and not dims and not filters and not time_range and not is_follow_up and not explain
                 and not any(a["kind"] == "metric" and a["term"] for a in ambiguities)):
             confidence = 0.0
-        return Interpretation(q, confidence, notes, is_follow_up, matched, ambiguities, claimed)
+        return Interpretation(q, confidence, notes, is_follow_up, matched, ambiguities, claimed, leftovers)
+
+    def _entities(self) -> list:
+        """Breakdowns that are things you count, such as consultants or customers."""
+        return list(dict.fromkeys(m["counts"] for m in self.model.metrics.values() if m.get("counts")))
+
+    def _entity_of(self, dim: str) -> str | None:
+        """The counted thing a value describes: a grade (Director) describes consultants. Same table, so same rows."""
+        if dim not in self.model.dimensions:
+            return None
+        join = self.model.dimensions[dim].get("join")
+        return next((e for e in self._entities() if e != dim and self.model.dimensions[e].get("join") == join), None)
 
 
 STOPWORDS = set("""
