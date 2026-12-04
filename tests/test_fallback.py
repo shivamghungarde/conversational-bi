@@ -1,5 +1,7 @@
 """Guarded SQL fallback (on-prem model drafts SQL the semantic model can't express) and the "Show steps" trace.
 
+The fallback is off by default (BI_SQL_FALLBACK=0). Switched on, it still runs only when the user picks it.
+
 The local model is a fake OpenAI-compatible server on 127.0.0.1, so the real HTTP path is exercised.
 
 Run with:  python3 -m unittest discover -s tests
@@ -96,7 +98,8 @@ class FallbackTestCase(unittest.TestCase):
     def setUpClass(cls):
         cls.llm = FakeLocalModel()
         threading.Thread(target=cls.llm.serve_forever, daemon=True).start()
-        cls.env = patch.dict("os.environ", {"BI_LOCAL_LLM_URL": cls.llm.url, "BI_LOCAL_LLM_MODEL": "fake"})
+        cls.env = patch.dict("os.environ", {"BI_LOCAL_LLM_URL": cls.llm.url, "BI_LOCAL_LLM_MODEL": "fake",
+                                            "BI_SQL_FALLBACK": "1"})
         cls.env.start()
         cls.tmp = Path(tempfile.mkdtemp())
         cls.reg = build_registry(Settings(data_dir=cls.tmp, live=False))
@@ -156,11 +159,22 @@ class FallbackTests(FallbackTestCase):
         for (customer,) in self.raw.execute("SELECT DISTINCT customer_name FROM orders LIMIT 50"):
             self.assertNotIn(customer, prompt)
 
-    def test_unknown_question_falls_through_to_a_draft(self):
-        res = self.ask("zxqv blorp")  # the rules match nothing, so the on-prem model drafts SQL
-        self.assertEqual(res["type"], "draft")
-        names = [b["response_format"]["json_schema"]["name"] for b in self.llm.requests]
-        self.assertEqual(names[-1], "sql_draft")
+    def test_unknown_question_offers_a_draft_but_never_runs_one(self):
+        for question in ("zxqv blorp", "What's the weather on Mars?"):
+            with self.subTest(question=question):
+                self.llm.requests.clear()
+                res = self.ask(question)
+                self.assertEqual(res["type"], "clarify")
+                self.assertEqual(res["ambiguity"], "unsupported")
+                self.assertEqual([o["clarification"] for o in res["options"]], [{"draft": True}])
+                self.assertNotIn("rows", res)
+                names = [b["response_format"]["json_schema"]["name"] for b in self.llm.requests]
+                self.assertNotIn("sql_draft", names)
+
+    def test_draft_discloses_what_its_limits_do_not_prove(self):
+        res = self.draft()
+        self.assertFalse(res["verified"])
+        self.assertTrue(any("don't show that it measures what you asked" in n for n in res["notes"]))
 
     def test_blocked_and_broken_drafts_never_run(self):
         for sql, last in [("SELECT * FROM snapshot", "Blocked the drafted SQL"),
@@ -193,6 +207,49 @@ class FallbackTests(FallbackTestCase):
             res = self.draft()
         self.assertFalse(res["ok"])
         self.assertEqual(self.llm.requests, [])
+
+
+class DefaultOffTests(FallbackTestCase):
+    """With a local model configured but BI_SQL_FALLBACK unset, no path may run a drafted query."""
+
+    def setUp(self):
+        super().setUp()
+        with patch.dict("os.environ", {"BI_LOCAL_LLM_URL": self.llm.url, "BI_LOCAL_LLM_MODEL": "fake"}, clear=False):
+            import os
+            os.environ.pop("BI_SQL_FALLBACK", None)
+            from bi.llm import LocalInterpreter
+            self.default = LocalInterpreter(self.engine.model, {})
+        self.saved = self.engine.llm.sql_fallback
+        self.engine.llm.sql_fallback = self.default.sql_fallback
+
+    def tearDown(self):
+        self.engine.llm.sql_fallback = self.saved
+
+    def test_off_unless_switched_on(self):
+        self.assertTrue(self.default.available)
+        self.assertFalse(self.default.sql_fallback)
+
+    def test_no_path_reaches_a_draft(self):
+        cases = [("zxqv blorp", None), ("What's the average shipping delay?", None),
+                 ("What's the average shipping delay?", {"draft": True})]  # an explicit request is refused too
+        for question, clarifications in cases:
+            with self.subTest(question=question, clarifications=clarifications):
+                self.llm.requests.clear()
+                res = self.ask(question, clarifications=clarifications)
+                self.assertNotEqual(res.get("type"), "draft")
+                self.assertNotIn("rows", res)
+                self.assertNotIn({"draft": True}, [o["clarification"] for o in res.get("options", [])])
+                names = [b["response_format"]["json_schema"]["name"] for b in self.llm.requests]
+                self.assertNotIn("sql_draft", names)
+
+    def test_http_draft_request_is_refused(self):
+        from fastapi.testclient import TestClient
+        from bi.server import create_app
+        with TestClient(create_app(self.reg.settings, self.reg)) as client:
+            res = client.post("/api/ask", json={"question": "What's the average shipping delay?", "dataset": "superstore",
+                                                "clarifications": {"draft": True}}).json()
+        self.assertFalse(res["ok"])
+        self.assertNotIn("rows", res)
 
 
 class StepTests(FallbackTestCase):

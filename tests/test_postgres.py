@@ -71,6 +71,31 @@ class PostgresChecks(unittest.TestCase):
         cls.admin.execute(f"DROP SCHEMA {cls.schema} CASCADE")
         cls.admin.close()
 
+    def test_statements_have_a_deadline(self):
+        (timeout,) = self.source.con.execute("SHOW statement_timeout").fetchone()
+        self.assertEqual(timeout, "10s")
+        with self.source.snapshot() as con:
+            with self.assertRaises(Exception) as caught:
+                con.execute("SET LOCAL statement_timeout = 50")
+                con.execute("SELECT pg_sleep(1)")
+        from bi.engine import timed_out
+        self.assertTrue(timed_out(caught.exception))
+
+    def test_values_are_bound_and_unknown_fields_refused(self):
+        injected = "A'); DROP TABLE facts;--"
+        r = self.engine.query({"metrics": ["revenue"], "dimensions": ["team"],
+                               "filters": [{"dimension": "team", "op": "in", "values": [injected, "A"]}]})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([row["team"] for row in r["rows"]], ["A"])
+        self.assertTrue(all("DROP" not in st["sql"] and "'A'" not in st["sql"] for st in r["sql"]))
+        self.assertIn(injected, r["sql"][0]["params"])
+        for bad in ({"metrics": ["revenue; DROP TABLE facts"]}, {"metrics": ["revenue"], "dimensions": ["team) OR (1=1"]},
+                    {"metrics": ["revenue"], "order_by": "revenue; DELETE FROM facts"}):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.engine.query(bad)["ok"])
+        (count,) = self.admin.execute(f"SELECT COUNT(*) FROM {self.schema}.facts").fetchone()
+        self.assertEqual(count, 4)
+
     def test_numeric_comparison(self):
         r = self.engine.query(SemanticQuery(metrics=["revenue"],dimensions=["team"],limit=1,
             time_range=TimeRange("2026-09-01","2026-10-01"),compare="previous_period"))
@@ -95,6 +120,7 @@ class PostgresChecks(unittest.TestCase):
 class _Stub:
     """Stands in for the on-prem model: returns whatever SQL the test sets."""
     available, sql_fallback, error = True, True, None
+    model_name = "stub"
     sql = None
 
     def draft_sql(self, question, schema_text, dialect, today=None):
@@ -139,7 +165,8 @@ class SuperstorePostgresChecks(unittest.TestCase):
         self.assertIn("returns", self.engine.health["schema"])
         spec = json.loads((ROOT / "semantic" / "superstore.json").read_text())
         spec["metrics"].insert(0, {"name": "bogus", "label": "Bogus", "sql": "SUM(o.no_such_column)",
-                                   "format": "number", "additive": True})
+                                   "format": "number", "additive": True,
+                                   "contract": {"aggregation": "sum", "unit": "count", "nulls": "ignored"}})
         broken = Engine("pg_broken", SemanticModel(spec, self.source.dialect), self.source)
         # One failing probe must not abort the session: every later definition is still checked and passes.
         self.assertEqual(set(broken.health["broken"]["metrics"]), {"bogus"})

@@ -74,13 +74,13 @@ class Source:
                     con.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     yield con
             else:
-                deadline = time.monotonic() + 10
-                con.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+                _deadline(con)
                 con.execute("BEGIN")
                 try:
                     yield con
                 finally:
                     con.rollback()
+                    _deadline(con)  # work after the snapshot (a health re-check) gets its own time, not the spent one
         finally:
             self._local.in_snapshot = False
 
@@ -99,10 +99,17 @@ class Source:
         return [(r[1], (r[2] or "").upper()) for r in rows]
 
 
+STATEMENT_SECONDS = 10  # SQLite: the progress handler stops work past this; Postgres: statement_timeout
+
+
+def _deadline(con, seconds: float = STATEMENT_SECONDS) -> None:
+    deadline = time.monotonic() + seconds
+    con.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+
+
 def _readonly_sqlite(path):
     con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False, timeout=5)
-    deadline = time.monotonic() + 10
-    con.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    _deadline(con)
     return con
 
 
@@ -138,7 +145,7 @@ class PostgresSource(Source):
 
     def connect(self):
         import psycopg
-        options = "-c statement_timeout=10000" + (f" -c search_path={self.search_path}" if self.search_path else "")
+        options = f"-c statement_timeout={STATEMENT_SECONDS * 1000}" + (f" -c search_path={self.search_path}" if self.search_path else "")
         con = psycopg.connect(self.url, autocommit=True, connect_timeout=5, options=options)
         con.execute("SET default_transaction_read_only = on")
         return con

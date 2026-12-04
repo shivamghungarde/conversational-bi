@@ -162,6 +162,22 @@ def create_app(settings: Optional[Settings] = None, registry: Optional[Registry]
     def health(request: Request):
         return {"ok": True, "datasets": len(request.app.state.registry.engines), "data_classification": settings.data_classification}
 
+    @app.get("/api/ready")
+    @use_case
+    def ready(request: Request):
+        """Readiness, apart from liveness (/api/health): every source's model must be checked and usable
+        (healthy or degraded) and its question log writable. Anything else is 503, never a success."""
+        sources = []
+        for engine in request.app.state.registry.engines.values():
+            engine.maybe_check_health()
+            h = engine.health_summary()
+            sources.append({"dataset": engine.id, "status": h["status"], "errors": h["errors"],
+                            "warnings": h["warnings"], "audit": dict(engine.audit)})
+        is_ready = bool(sources) and all(s["status"] in ("healthy", "degraded") and s["audit"]["status"] != "failing"
+                                         for s in sources)
+        return JSONResponse({"ok": is_ready, "ready": is_ready, "sources": sources},
+                            status_code=200 if is_ready else 503)
+
     @app.get("/api/datasets")
     @use_case
     def datasets(request: Request):
@@ -178,7 +194,7 @@ def create_app(settings: Optional[Settings] = None, registry: Optional[Registry]
         engine = request.app.state.registry.get(dataset)
         if refresh:
             engine.check_health()
-        return dict(engine.health_summary(), dataset=engine.id, label=engine.model.label)
+        return dict(engine.health_summary(), dataset=engine.id, label=engine.model.label, audit=dict(engine.audit))
 
     @app.get("/api/samples")
     @use_case

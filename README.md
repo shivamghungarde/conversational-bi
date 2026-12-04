@@ -83,6 +83,39 @@ Uploaded files are stored in `data/synthetic/uploads/`. Imports require `X-Data-
 
 Old `data/uploads/` files are not automatically loaded or labelled synthetic. Re-import mock files through the UI. This declaration does not inspect files for personal data: use fabricated records only. The current profile rejects `BI_DATA_CLASSIFICATION` values other than `synthetic`.
 
+### Metric contracts
+
+Each shipped model has a `governance` block and a `contract` on every metric. The contract states what the number
+means:
+
+- `aggregation`: `sum`, `ratio`, `distinct_count` or `average`
+- `unit` (currency, hours, count, ratio)
+- `denominator` for a ratio
+- `counts_once` for a distinct count
+- `nulls`: aggregates skip blanks; a zero denominator gives a blank, never 0
+
+The governance block holds the model's grain, calendar (Gregorian, ISO weeks, fiscal year starting January), currency,
+freshness rule, version and `owner` (`null`: unassigned; the demo's definitions have no business owner).
+
+The model's `status` is one of:
+
+- `draft`: inferred or unreviewed. Answers say so. A model without a `governance` block, or with the importer's
+  `draft` flag, is always a draft.
+- `demo`: complete contracts, synthetic data only.
+- `approved`: also needs `owner`, `approved_by` and `approved_at`.
+
+A non-draft model whose contracts are missing or disagree with its SQL fails to load. Examples: a `SUM` called a
+ratio, a ratio marked additive, a join with no `cardinality`, a calendar the compiler doesn't implement.
+
+`governance.reviewed_definitions` is a fingerprint of everything that changes a number: metric, dimension, join and
+time SQL plus the contracts. Labels and synonyms don't count. If the definitions change without that fingerprint
+being updated:
+
+- the health check reports a `review` warning, and the status becomes `degraded`
+- every answer carries a note that the definitions changed since review
+
+Answers, the catalog and CSV exports carry `definitions: {version, status, review_pending}`.
+
 ### Model health check
 
 When a source connects, the agent checks its semantic model against the database. All checks are read-only:
@@ -96,6 +129,15 @@ When a source connects, the agent checks its semantic model against the database
 It runs again **while the app is running**: every `BI_HEALTH_INTERVAL` seconds (default 300, `0` turns the timer off),
 whenever a CSV/Excel source changes, and straight after the database refuses a governed query. Each new problem
 is logged once, and recovery is logged too.
+
+Every report has a `status`:
+
+- `healthy`: no findings.
+- `degraded`: warnings only; questions still run.
+- `unhealthy`: at least one definition is broken.
+- `unknown`: the check itself couldn't run.
+
+An `unknown` check is reported with `ok: false` and an error, never as healthy.
 
 **Questions keep running through simple changes:**
 
@@ -135,10 +177,10 @@ Run it on a schedule or before a release (exit code 1 when anything is broken):
 | `BI_DEMO` | `1` | `0` hides the demo dataset |
 | `BI_LIVE` / `BI_LIVE_INTERVAL` | `1` / `8` | Demo live feed of late timesheets, and seconds between batches |
 | `BI_LOCAL_LLM_URL` / `BI_LOCAL_LLM_MODEL` | off | Optional **self-hosted** model (Ollama, vLLM, LM Studio) for unusual phrasings. Private-network addresses only. **Tested against a stand-in OpenAI-compatible server only**; no real local model was available while building. |
-| `BI_SQL_FALLBACK` | `1` | With a local model set, questions the semantic model can't express may get a **guarded draft**: the model writes one SELECT from table and column names (never data rows), it must pass `bi/sqlguard.py` and the database's own checks, runs read-only with a 200-row cap, and is marked **Unverified**. `0` turns this off. |
+| `BI_SQL_FALLBACK` | `0` | Off by default: a question the semantic model can't express is refused with a hint, and no drafted SQL runs. `1` (synthetic demo only, with a local model set) adds **Something else: let the on-prem model try** to that refusal. Only when the user picks it does the model write one SELECT from table and column names (never data rows). The SELECT must pass `bi/sqlguard.py` and the database's own checks, and it runs read-only under the statement deadline with a 200-row cap. The answer is marked **Unverified**. These limits bound what the query can touch; they don't show that it is correct, and the row cap doesn't limit the work the database does. |
 | `BI_HEALTH_INTERVAL` | `300` | Seconds between automatic model health checks while running; `0` turns the timer off |
 | `BI_DEMO_POSTGRES_URL` | off | Runs the Superstore demo on PostgreSQL (a URL, or `embedded`) |
-| `PORT` / `BI_HOST` | `8765` / `127.0.0.1` | Where the server listens |
+| `PORT` / `BI_HOST` | `8765` / `127.0.0.1` | Where the server listens. `BI_HOST` must be a loopback address: the demo has no authentication |
 | `BI_DATA_DIR` | `data/synthetic/` | Demo database, uploads, cache and the question log |
 
 ## What a user can do
@@ -152,12 +194,16 @@ Run it on a schedule or before a release (exit code 1 when anything is broken):
 - **Answer clarifying questions** with one click.
 - **Make custom breakdowns instantly** with the breakdown, trend, metric and compare controls. Click any table
   value to drill into it.
+- **Export with its caveats:** the CSV download starts with the answer's status (governed or Unverified), the
+  question, source, answer time, data "as of" time, the interpreter and language model when one was used, whether
+  the rows are complete, any left-out breakdowns and every note. Then come a blank line and the table.
 - **Trust it:** chips show what was understood, **Show steps** lists every step taken (source, interpretation,
   compiled SQL, read-only run, narration) followed by the exact SQL, and each answer shows its "as of" time. The
   open/closed choice is remembered.
-- **Go beyond the model, carefully:** when no governed measure fits and a local model is configured, a clarifying
-  question offers "Something else: let the on-prem model try". The answer is clearly marked Unverified, and a
-  blocked draft shows what was refused and why.
+- **Go beyond the model, carefully (opt-in):** with `BI_SQL_FALLBACK=1` and a local model configured, a question
+  no governed measure fits offers "Something else: let the on-prem model try". Nothing is drafted until the user
+  picks it, the answer is clearly marked Unverified, and a blocked draft shows what was refused and why. By default
+  the option isn't offered.
 - **Start from examples:** sample questions come from the dataset's semantic model through `/api/samples`, rotate
   in the input placeholder (Alt + Enter accepts one) and appear as starter cards on an empty screen.
 
@@ -211,7 +257,9 @@ web/                UI (vanilla HTML/CSS/JS, no build step)
 | GET | `/api/samples?dataset=` | | sample questions (shuffled) |
 | GET | `/api/model?dataset=` | | measures, dimensions and values, plus freshness |
 | GET | `/api/freshness?dataset=` | | when the data last changed, coverage |
-| GET | `/api/model/health?dataset=&refresh=` | | the model health check: `ok`, error and warning counts, findings. `refresh=true` runs it again |
+| GET | `/api/health` | | liveness only: the process is up. It says nothing about the data |
+| GET | `/api/ready` | | readiness: `200` when every source's model is `healthy` or `degraded` and its question log is being written; otherwise `503`, with each source's `status` and `audit` |
+| GET | `/api/model/health?dataset=&refresh=` | | the model health check: `ok`, `status`, error and warning counts, findings, and `audit` (`ok`, `failing` or `disabled`, with failed-write count). `refresh=true` runs it again |
 | POST | `/api/ask` | `{dataset, question, context?, context_dataset?, clarifications?}` | `type` of `result`, `explain` or `clarify`, plus the `dataset` that answered. `dataset: "auto"` routes the question to the source whose measures match it, and asks which source to use when several fit. |
 | POST | `/api/query` | `{dataset, query}` | runs a structured query (custom breakdowns) |
 | POST | `/api/upload` | raw file, `X-Filename` and `X-Data-Classification: synthetic` headers | adds a CSV/Excel dataset |
@@ -234,6 +282,17 @@ node tests/test_ui.cjs
 ```
 
 The GitHub workflow repeats these on Python 3.9, 3.12 and 3.13, and runs a separate synthetic PostgreSQL service.
+
+**Scenario evaluation.** `docs/evaluation/scenarios.csv` holds the architecture assessment's 200 stable scenario IDs.
+Each is linked to the regression tests that check it on the synthetic fixtures, or to none, with any gap stated.
+`.venv/bin/python tests/evaluate_scenarios.py` runs the linked tests and writes `scenario_results.csv` and
+`scenario_run.json`, which records the commit, runtime, definition versions and a summary per gate. A scenario with no
+linked test, or a skipped one, stays **Not Tested**. This is code-level synthetic evidence only. It isn't live-model,
+load, penetration or legal validation.
+
+**Local latency baseline.** `.venv/bin/python tests/benchmark.py [runs]` asks every sample question one at a time and
+prints p50/p95 latency per dataset with the machine it ran on. It describes this machine and the synthetic fixture
+sizes only; it is not a capacity claim.
 For local PostgreSQL integration, install `pgserver` (an embedded server starts for the tests) or set
 `BI_TEST_POSTGRES_URL` to a **disposable test database** where the test account can create and drop a randomly
 named schema. These checks do not certify production capacity or validate a live LLM's
@@ -253,15 +312,20 @@ Safety and data contracts:
 - Uploads validate a staged replacement before activating it. Model sidecars use `<file>.csv.semantic.json` or
   `<file>.xlsx.semantic.json`, so extensions and source IDs stay separate. Older sidecars should be reviewed and
   migrated to these names; they are not automatically reused.
-- Questions use coherent read snapshots. SQL work has a 10-second statement/progress limit; HTTP concurrency is
-  capped at 16 with request read timeouts. These are local-demo limits, not measured capacity guarantees.
+- Questions use coherent read snapshots. SQL work has a 10-second limit: the SQLite progress handler for each read
+  snapshot, and `statement_timeout` on PostgreSQL. Work past it is stopped in the database, not just abandoned by the
+  web layer. The answer then says it ran past its time limit (`timed_out: true`), returns no rows, and doesn't
+  trigger a model re-check. HTTP concurrency is capped at 16 with request read timeouts. These are local-demo
+  limits, not measured capacity guarantees.
 - File schema changes require reimporting/reviewing the model. The last good cache is preserved on failure.
 - Default logs omit raw questions, filters and errors, use private permissions and rotate at 5 MB (one previous file).
   `BI_LOG_QUESTIONS=1` enables sensitive question/query logging for local evaluation; manage retention accordingly.
 - The local model has a 768-token output cap and a 1 MB response cap; redirects, environment proxies and link-local
   destinations are refused. Network egress rules remain necessary for deployment assurance.
-- Non-loopback serving requires explicit `BI_ALLOW_NETWORK=1` and an authenticated TLS reverse proxy. Add allowed
-  proxy hostnames through `BI_ALLOWED_HOSTS` (comma-separated). This flag **does not implement authentication**.
+- **Local only.** There is no authentication, so the server binds to this machine only. `BI_HOST` must be a loopback
+  address, `BI_ALLOW_NETWORK=1` is refused, and `BI_ALLOWED_HOSTS` may name only `localhost`, `127.0.0.1` or `::1`.
+  Serving it more widely needs an identity and authorization boundary first (see `docs/PLATFORM_IMPROVEMENT.md`,
+  Phase 4).
 
 Automatic import approval, SSO, measured load capacity and full browser accessibility certification remain future
 pilot work. The application remains intended for a supervised local demo with synthetic data.

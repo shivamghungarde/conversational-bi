@@ -14,7 +14,8 @@ names. That SQL is untrusted, checked by bi/sqlguard.py, run read-only, and labe
 Off unless configured:
   BI_LOCAL_LLM_URL     e.g. http://localhost:11434   (Ollama) or http://10.0.0.5:8000 (vLLM)
   BI_LOCAL_LLM_MODEL   e.g. llama3.1:8b-instruct
-  BI_SQL_FALLBACK      1 (default) lets it draft guarded SQL when the semantic model can't answer; 0 turns that off
+  BI_SQL_FALLBACK      0 (default): never draft SQL. 1 offers a guarded, unverified draft as an explicit choice
+                       when the semantic model can't answer; it never runs without that choice
 """
 from __future__ import annotations
 
@@ -131,8 +132,9 @@ class LocalInterpreter:
         self.model = model
         self.url = os.environ.get("BI_LOCAL_LLM_URL", "").rstrip("/")
         self.model_name = os.environ.get("BI_LOCAL_LLM_MODEL", "")
-        # Guarded SQL fallback for questions the semantic model can't answer. On whenever a local model is set.
-        self.sql_fallback = os.environ.get("BI_SQL_FALLBACK", "1") == "1"
+        # Guarded SQL fallback for questions the semantic model can't answer: off unless explicitly switched on,
+        # and even then it only runs when the user picks it.
+        self.sql_fallback = os.environ.get("BI_SQL_FALLBACK", "0") == "1"
         self.error = None
         if self.url and not is_on_premises(self.url):
             self.error = f"BI_LOCAL_LLM_URL {self.url} is not on a private network; refusing to send questions there."

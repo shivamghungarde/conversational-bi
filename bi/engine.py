@@ -25,8 +25,17 @@ _LOG_LOCK = threading.Lock()
 
 
 GENERIC_SOURCE_ERROR = "The data or query could not be read. Check its structure and source schema."
+TIMEOUT_ERROR = ("The query ran past its time limit and was stopped, so there is no answer. "
+                 "Narrow the period or the breakdown and try again.")
 HEALTH_INTERVAL = float(os.environ.get("BI_HEALTH_INTERVAL", "300"))  # seconds between automatic re-checks; 0: off
 log = logging.getLogger("bi.health")
+
+
+def timed_out(exc: BaseException) -> bool:
+    """The database stopped the statement at its deadline (SQLite's progress handler, Postgres statement_timeout)."""
+    if isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc):
+        return True
+    return type(exc).__name__ == "QueryCanceled"
 
 
 class SourceFailure(Exception):
@@ -69,6 +78,9 @@ class Engine:
         self._values_lock = threading.Lock()
         self._values_key = None
         self.health = None
+        # Whether the question log is being written. A failed write never blocks an answer, but it is reported.
+        self.audit = {"status": "ok" if log_path else "disabled", "failed_writes": 0, "last_failure": None,
+                      "reason": None}
         self._health_lock = threading.Lock()
         self._health_at = 0.0
         self._health_version = None
@@ -112,10 +124,8 @@ class Engine:
                                                          self._remembered())
                 self._remember(renames)
                 health.save_snapshot(path, report, accept=accept)
-            except Exception as exc:
-                report = {"ok": True, "errors": 0, "warnings": 1, "broken": {}, "schema": {}, "findings": [
-                    {"level": health.WARNING, "kind": "check", "item": "health",
-                     "message": f"The model health check couldn't run: {health._reason(exc)}"}]}
+            except Exception as exc:  # the check itself failed: the state is unknown, never healthy
+                report = health.unknown(health._reason(exc))
             if renames != self.renames:
                 self.model, self.renames = active, renames
                 self._values_key = None  # re-read breakdown values (and rebuild the parser) under the new names
@@ -148,7 +158,9 @@ class Engine:
 
     def health_summary(self) -> dict:
         h = self.health or {}
-        return {k: h.get(k) for k in ("ok", "checked_at", "errors", "warnings", "findings")}
+        out = {k: h.get(k) for k in ("ok", "checked_at", "errors", "warnings", "findings")}
+        out["status"] = h.get("status") or health.UNKNOWN
+        return out
 
     def _after_failure(self, failure: SourceFailure) -> dict:
         """A governed query failed in the database: re-check the model. If the check found a way to keep
@@ -246,7 +258,7 @@ class Engine:
         for d in cat["dimensions"]:
             d["values"] = [str(v) for v in self.dimension_values.get(d["name"], [])][:200]
         cat.update(id=self.id, llm_enabled=self.llm.available, llm_error=self.llm.error, health=self.health_summary(),
-                   source=self.source.type_word, freshness=self.freshness())
+                   source=self.source.type_word, freshness=self.freshness(), definitions=self._definitions())
         return cat
 
     def freshness(self) -> dict:
@@ -293,7 +305,7 @@ class Engine:
                 if llm_q is None:
                     _step(steps, "Read the question", "The built-in rules and the on-prem language model "
                                                       "couldn't match it to the semantic model")
-                    return self._fallback(question, message, today, started, steps)
+                    return self._not_covered(question, message, started, steps)
                 q, engine, notes = llm_q, "local-llm", []
                 interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
             except Exception as exc:  # local model down or returned bad JSON: use the rule parser's result
@@ -302,12 +314,12 @@ class Engine:
 
         if interp.confidence == 0 and engine == "rules" and not clarifications:
             _step(steps, "Read the question", "The built-in rules couldn't match it to the semantic model")
-            return self._fallback(
+            return self._not_covered(
                 question,
                 "I couldn't match that to anything in the data. Try naming a measure (like "
                 + ", ".join(self.model.metrics[m]["label"].lower() for m in self.model.featured_metrics[:3])
                 + ") and how to slice it.",
-                today, started, steps,
+                started, steps,
             )
         if engine == "rules":
             _step(steps, "Read the question", f"Built-in rules, no language model · confidence {interp.confidence:.2f}")
@@ -325,6 +337,8 @@ class Engine:
             out = self.query(q, started=started)
         out.update(question=question, engine=engine, notes=notes + out.get("notes", []),
                    confidence=round(interp.confidence, 2), steps=steps + out.get("steps", []))
+        if engine != "rules":
+            out["model"] = self.llm.model_name  # which language model read the question
         self._log(out)
         return out
 
@@ -360,6 +374,8 @@ class Engine:
         except (QueryError, ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc), "elapsed_ms": _ms(started)}
         except Exception as exc:  # the database refused it: a renamed column, a dropped table, a lost connection
+            if timed_out(exc):  # stopped at its deadline: not drift, so no re-check or retry
+                return {"ok": False, "error": TIMEOUT_ERROR, "timed_out": True, "elapsed_ms": _ms(started)}
             raise SourceFailure(q, started) from exc
         steps = []
         _step(steps, "Matched the semantic model", self._reading(q))
@@ -399,11 +415,12 @@ class Engine:
             **({"ranked": result["ranked"]} if result.get("ranked") else {}),
             "suggestions": narrate.suggestions(self.model, q),
             "freshness": freshness,
+            "definitions": self._definitions(),
             "steps": steps + [{"title": "Wrote the answer", "detail": "Plain-English template filled from the result; "
                                                                       "no language model"}],
             **({"partial": {"left_out": [d for d, _ in dropped]}} if dropped else {}),
             "notes": followed + (["Only the first groups are displayed; totals include all matching data."] if result.get("truncated") else [])
-                     + (["Draft import: review metric aggregation and units before business use."] if self.model.spec.get("draft") else []),
+                     + self._definition_notes(),
             "elapsed_ms": _ms(started),
         }
 
@@ -422,6 +439,8 @@ class Engine:
         except (QueryError, ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc), "elapsed_ms": _ms(started)}
         except Exception as exc:
+            if timed_out(exc):  # stopped at its deadline: not drift, so no re-check or retry
+                return {"ok": False, "error": TIMEOUT_ERROR, "timed_out": True, "elapsed_ms": _ms(started)}
             raise SourceFailure(q, started) from exc
         chips = narrate.describe(self.model, q)
         chips = [c for c in chips if c["kind"] != "compare"] + [{
@@ -440,9 +459,11 @@ class Engine:
                                                                       "compare": q.compare}}
                          for r in res["ranking"][:3]],
             freshness=self.freshness(),
+            definitions=self._definitions(),
             notes=self._rename_notes(q) + (
                 [f"Left out {narrate._join(sorted(self.model.dimensions[d]['label'].lower() for d in self.model.dimensions if d not in self._working_model().dimensions))}"
-                 ": no longer matches the database"] if self._working_model() is not self.model else []),
+                 ": no longer matches the database"] if self._working_model() is not self.model else [])
+            + self._definition_notes(),
             elapsed_ms=_ms(started),
         )
         split = "rate and mix" if res.get("decomposition") == "rate_mix" else "contribution"
@@ -464,9 +485,7 @@ class Engine:
     def _clarify(self, question: str, amb: dict, today: dt.date, started: float) -> dict:
         kind = amb["kind"]
         tomorrow = (today + dt.timedelta(days=1)).isoformat()
-        draft = ([{"label": "Something else: let the on-prem model try",
-                   "hint": "It writes a read-only query from the tables; the answer is marked unverified",
-                   "clarification": {"draft": True}}] if self.llm.available and self.llm.sql_fallback else [])
+        draft = self._draft_option()
         if kind == "constraint":
             return {"ok": True, "type": "clarify", "question": question,
                     "prompt": "What do you mean by ‘" + amb["term"] + "’? I cannot apply that condition safely. Please rephrase using a known measure, period and group.",
@@ -545,6 +564,26 @@ class Engine:
         names = [self.model.spec["base_table"]] + [j["table"] for j in self.model.joins.values()]
         return {sqlguard._bare(n) for n in names}
 
+    def _draft_option(self) -> list:
+        """The explicit opt-in to a drafted query, offered only when BI_SQL_FALLBACK=1 and a local model is set."""
+        if not (self.llm.available and self.llm.sql_fallback):
+            return []
+        return [{"label": "Something else: let the on-prem model try",
+                 "hint": "It writes a read-only query from the tables; the answer is marked unverified",
+                 "clarification": {"draft": True}}]
+
+    def _not_covered(self, question: str, message: str, started: float, steps: list) -> dict:
+        """The governed definitions can't answer. Never run a drafted query on our own: refuse, and offer the
+        draft as a choice only where it has been switched on."""
+        draft = self._draft_option()
+        if not draft:
+            return self._unanswerable(question, message, started, steps)
+        out = {"ok": True, "type": "clarify", "question": question, "ambiguity": "unsupported",
+               "prompt": message + " The governed definitions don't cover it.", "options": draft,
+               "steps": steps, "elapsed_ms": _ms(started)}
+        self._log(out)
+        return out
+
     @guarded(snapshot=True)
     def _fallback(self, question: str, message: str, today: dt.date, started: float, steps: list) -> dict:
         """The semantic model can't answer: let the on-prem model draft one guarded, read-only SELECT."""
@@ -592,8 +631,11 @@ class Engine:
         out = {
             "ok": True, "type": "draft", "verified": False, "label": DRAFT_LABEL, "question": question,
             "answer": answer, "note": note, "columns": columns, "rows": rows, "truncated": result["truncated"],
-            "sql": [{"sql": checked, "params": []}], "engine": "local-llm-sql", "freshness": self.freshness(),
-            "notes": [f"Showing the first {sqlguard.MAX_ROWS} rows."] if result["truncated"] else [],
+            "sql": [{"sql": checked, "params": []}], "engine": "local-llm-sql", "model": self.llm.model_name,
+            "freshness": self.freshness(),
+            "notes": ([f"Showing the first {sqlguard.MAX_ROWS} rows."] if result["truncated"] else []) + [
+                "The read-only snapshot, table list, time limit and row cap bound what this query could touch; "
+                "they don't show that it measures what you asked."],
             "steps": steps + [{"title": "Wrote the answer", "detail": "Row count only; the model's own description "
                                                                       "is shown separately and is unverified"}],
             "suggestions": [], "elapsed_ms": _ms(started),
@@ -612,6 +654,19 @@ class Engine:
         for m in self.model.metrics.values():
             lines.append(f"- {m['label']}: {m['sql']}")
         return "\n".join(lines)
+
+    def _definitions(self) -> dict:
+        """Which definitions produced the numbers: the reviewed model as written, not any renamed columns read."""
+        m = self.base_model
+        return {"version": m.version, "status": m.status, "review_pending": m.review_pending}
+
+    def _definition_notes(self) -> list:
+        m = self.base_model
+        if m.status == "draft":
+            return ["Draft definitions: review metric aggregation and units before business use."]
+        if m.review_pending:
+            return ["The metric definitions changed since they were last reviewed; check them before relying on this."]
+        return []
 
     def _unanswerable(self, question: str, message: str, started: float, steps: list | None = None) -> dict:
         out = {"ok": False, "question": question, "error": message, "elapsed_ms": _ms(started),
@@ -640,8 +695,15 @@ class Engine:
                 fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a") as fh:
                     fh.write(json.dumps(entry, default=str) + "\n")
-        except OSError:
-            pass  # failure to write telemetry must not prevent an answer
+            if self.audit["status"] == "failing":
+                log.warning("%s: the question log is being written again", self.id)
+            self.audit["status"] = "ok"
+        except OSError as exc:  # never block an answer, but never pretend the log was written either
+            if self.audit["status"] != "failing":
+                log.error("%s: couldn't write the question log (%s)", self.id, type(exc).__name__)
+            self.audit.update(status="failing", failed_writes=self.audit["failed_writes"] + 1,
+                              last_failure=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                              reason=type(exc).__name__)
 
 
 

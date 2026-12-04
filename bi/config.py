@@ -16,6 +16,9 @@ def flag(name: str, default: bool) -> bool:
     return value == "1"
 
 
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = ROOT / "data" / "synthetic"
@@ -37,8 +40,14 @@ class Settings:
     def __post_init__(self):
         if self.data_classification != "synthetic":
             raise ValueError("This deployment supports synthetic data only. Real-data deployment requires a separate reviewed profile.")
-        if self.host not in ("127.0.0.1", "localhost", "::1") and not self.allow_network:
-            raise ValueError("Network binding requires explicit BI_ALLOW_NETWORK=1. This demo does not provide authentication.")
+        # Local only. There is no authentication, so no setting may serve it beyond this machine, and no proxy
+        # hostname may be trusted. Lifting this needs an identity and authorization boundary first.
+        if self.allow_network or self.host not in LOOPBACK:
+            raise ValueError("Network serving is disabled: this demo has no authentication, so it binds to this "
+                             "machine only (BI_HOST must be 127.0.0.1, localhost or ::1; BI_ALLOW_NETWORK is not supported).")
+        if any(h not in LOOPBACK + ("testserver",) for h in self.allowed_hosts):
+            raise ValueError("BI_ALLOWED_HOSTS may name this machine only (localhost, 127.0.0.1, ::1): "
+                             "proxying the demo onto a network is not supported.")
         if (not 1 <= self.port <= 65535 or not math.isfinite(self.live_interval) or self.live_interval <= 0
                 or self.max_requests < 1 or not math.isfinite(self.request_timeout) or self.request_timeout <= 0):
             raise ValueError("Invalid port, live interval or request limit.")

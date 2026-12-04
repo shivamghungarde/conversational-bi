@@ -204,8 +204,12 @@ const typeBadge = (word) => h("span", { class: "type-badge" }, word);
 // The model health check: does the semantic model still match the database behind this source?
 function healthNote(d) {
   const hl = d && d.health;
-  if (!hl || (!hl.errors && !hl.warnings)) return null;
+  if (!hl) return null;
   const findings = hl.findings || [];
+  if (hl.status === "unknown") {
+    return { level: "error", text: "Needs review: the model check couldn't run", items: findings.map((f) => f.message) };
+  }
+  if (!hl.errors && !hl.warnings) return null;
   if (hl.errors) {
     return { level: "error", items: findings.filter((f) => f.level === "error").map((f) => f.message),
       text: `Needs review: ${hl.errors} definition${hl.errors === 1 ? " no longer matches" : "s no longer match"} the database` };
@@ -454,7 +458,7 @@ function renderDraft(msg, res) {
     h("p", { class: "unverified" }, h("span", { class: "unverified-badge" }, "Unverified"), res.label.replace(/^Unverified: (.)/, (_, c) => c.toUpperCase())),
     h("p", { class: "lead" }, res.answer),
     res.note ? h("p", { class: "model-note" }, `The model's description: ${res.note}`) : "");
-  renderTable(msg, res.columns, res.rows, null, "Drafted result");
+  renderTable(msg, res.columns, res.rows, null, "Drafted result", res);
 }
 
 function setupMeta(msg, res, open) {
@@ -518,7 +522,7 @@ function renderExplain(msg, res) {
   const draw = () => {
     const members = res.drivers[pick.value] || [];
     box.replaceChildren(driverChart(members.slice(0, 8), kind, res.decomposition, msg.width));
-    renderTable(msg, driverColumns(res), members, null, `Contribution by ${dimOf(pick.value, msg.model).label.toLowerCase()}`);
+    renderTable(msg, driverColumns(res), members, null, `Contribution by ${dimOf(pick.value, msg.model).label.toLowerCase()}`, res);
   };
   pick.onchange = draw;
   viz.append(h("div", { class: "chart-title", style: "margin-top:16px" }, "What drove it, by ", pick), box);
@@ -838,8 +842,31 @@ function csvCell(value) {
   return `"${String(safe ?? "").replace(/"/g, '""')}"`;
 }
 
+// The answer's trust details go with the exported rows: a CSV must not read as more certain than the screen did.
+function exportCsv(cols, rows, trust) {
+  const t = trust || {};
+  const meta = [["Status", !trust ? "Unknown: no trust details came with this table"
+    : t.verified === false ? (t.label || "Unverified")
+    : "Governed: compiled from the semantic model's definitions"]];
+  if (t.question) meta.push(["Question", t.question]);
+  if (t.dataset) meta.push(["Source", `${t.dataset.label || t.dataset.id} (${t.dataset.source || t.dataset.type || ""})`.replace(" ()", "")]);
+  const f = t.freshness || {};
+  if (f.checked_at) meta.push(["Answered at", f.checked_at]);
+  if (f.latest_update) meta.push(["Data as of", f.latest_update]);
+  meta.push(["Interpreted by", t.engine === "local-llm-sql" ? "On-prem language model, drafted SQL"
+    : t.engine === "local-llm" ? "On-prem language model, checked against the semantic model"
+    : t.engine === "rules" ? "Built-in rules, no language model" : "Governed query from the controls"]);
+  if (t.model) meta.push(["Language model", t.model]);
+  if (t.definitions) meta.push(["Definitions", `${t.definitions.version} (${t.definitions.status}${t.definitions.review_pending ? ", changed since review" : ""})`]);
+  meta.push(["Complete", t.truncated ? `No: only the first ${rows.length} rows` : "Yes"]);
+  if (t.partial && t.partial.left_out && t.partial.left_out.length) meta.push(["Left out", t.partial.left_out.join("; ")]);
+  for (const note of t.notes || []) meta.push(["Note", note]);
+  const line = (vals) => vals.map(csvCell).join(",");
+  return [...meta.map(line), "", line(cols.map((c) => c.label)), ...rows.map((r) => line(cols.map((c) => r[c.name])))].join("\n");
+}
+
 // ---------- table ----------
-function renderTable(msg, cols, sourceRows, res, title) {
+function renderTable(msg, cols, sourceRows, res, title, trust = res) {
   const el = msg.el, table = $("table", el);
   const rows = sourceRows.slice();
   let sort = null;
@@ -878,8 +905,7 @@ function renderTable(msg, cols, sourceRows, res, title) {
   draw();
   $(".csv", el).onclick = (e) => {
     e.preventDefault();
-    const line = (vals) => vals.map(csvCell).join(",");
-    const csv = [line(cols.map((c) => c.label)), ...sourceRows.map((r) => line(cols.map((c) => r[c.name])))].join("\n");
+    const csv = exportCsv(cols, sourceRows, trust);
     const a = h("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })), download: "result.csv" });
     a.click();
     URL.revokeObjectURL(a.href);

@@ -8,6 +8,7 @@ SQL comes from the model file; every user-supplied value is a bound parameter.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import re
 import copy
@@ -24,6 +25,79 @@ MAX_LIMIT = 1000
 
 class QueryError(ValueError):
     """A SemanticQuery that does not fit the model."""
+
+
+# ---- governed contracts ----------------------------------------------------------------------------------------
+# A model is "draft" (inferred or unreviewed: answers say so), "demo" (complete, checked contracts for synthetic
+# data, no business owner) or "approved" (also needs a named owner, approver and date). Nothing is elevated silently:
+# a model with no "governance" block, or with the importer's "draft" flag, is a draft.
+STATUSES = ("draft", "demo", "approved")
+AGGREGATIONS = ("sum", "ratio", "distinct_count", "average")
+NULL_RULES = ("ignored",)  # SQL aggregates skip NULLs; a zero denominator gives NULL (shown as "–"), never 0
+CALENDAR = {"system": "gregorian", "week": "iso", "fiscal_year_start_month": 1}  # what the compiler implements
+CARDINALITIES = ("many_to_one", "many")
+_AGGREGATION_SQL = {"sum": r"^SUM\(", "distinct_count": r"^COUNT\(DISTINCT ", "average": r"^AVG\(",
+                    "ratio": r"NULLIF\("}
+
+
+def contract_problems(spec: dict) -> list:
+    """Why a non-draft model's business meaning is not explicit or not consistent with its SQL (empty when it is)."""
+    g = spec.get("governance") or {}
+    problems = []
+    for key in ("version", "grain", "freshness"):
+        if not isinstance(g.get(key), str) or not g[key].strip():
+            problems.append(f"governance.{key} is required")
+    if "owner" not in g:
+        problems.append("governance.owner is required (null means unassigned)")
+    if g.get("calendar") != CALENDAR:
+        problems.append(f"governance.calendar must be {json.dumps(CALENDAR)}, the only calendar the compiler implements")
+    if g.get("status") == "approved" and not (g.get("owner") and g.get("approved_by") and g.get("approved_at")):
+        problems.append("an approved model needs owner, approved_by and approved_at")
+    if spec.get("time_dimension") and not spec["time_dimension"].get("freshness_sql"):
+        problems.append("time_dimension.freshness_sql is required")
+    metrics = {m["name"]: m for m in spec.get("metrics", [])}
+    for name, m in metrics.items():
+        c = m.get("contract") or {}
+        agg = c.get("aggregation")
+        if agg not in AGGREGATIONS:
+            problems.append(f"metric {name}: contract.aggregation must be one of {', '.join(AGGREGATIONS)}")
+            continue
+        if not isinstance(c.get("unit"), str) or not c["unit"]:
+            problems.append(f"metric {name}: contract.unit is required")
+        if c.get("nulls") not in NULL_RULES:
+            problems.append(f"metric {name}: contract.nulls must be one of {', '.join(NULL_RULES)}")
+        sql = " ".join(m.get("sql", "").split())
+        if not re.search(_AGGREGATION_SQL[agg], sql, re.I):
+            problems.append(f"metric {name}: its SQL doesn't match aggregation '{agg}'")
+        if bool(m.get("additive")) != (agg == "sum"):
+            problems.append(f"metric {name}: only sums are additive")
+        if agg == "ratio":
+            den = c.get("denominator")
+            if den not in metrics:
+                problems.append(f"metric {name}: contract.denominator must name a metric")
+            elif m.get("ratio") and m["ratio"].get("denominator") != den:
+                problems.append(f"metric {name}: contract.denominator disagrees with its ratio")
+        if agg == "distinct_count" and not c.get("counts_once"):
+            problems.append(f"metric {name}: contract.counts_once must say what is counted once")
+    for name, j in (spec.get("joins") or {}).items():
+        if j.get("cardinality") not in CARDINALITIES:
+            problems.append(f"join {name}: cardinality must be one of {', '.join(CARDINALITIES)}")
+    return problems
+
+
+def definitions_hash(spec: dict) -> str:
+    """A fingerprint of everything that changes a number: metric, dimension, join and time SQL plus contracts.
+    Labels, synonyms and sample questions don't count."""
+    keep = {
+        "base_table": spec.get("base_table"),
+        "metrics": sorted([{k: m.get(k) for k in ("name", "sql", "joins", "ratio", "additive", "contract")}
+                           for m in spec.get("metrics", [])], key=lambda m: m["name"]),
+        "dimensions": sorted([{k: d.get(k) for k in ("name", "sql", "join")} for d in spec.get("dimensions", [])],
+                             key=lambda d: d["name"]),
+        "joins": spec.get("joins") or {},
+        "time": {k: (spec.get("time_dimension") or {}).get(k) for k in ("sql", "freshness_sql")},
+    }
+    return hashlib.sha1(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:12]
 
 
 @dataclass
@@ -175,6 +249,19 @@ class SemanticModel:
             raise QueryError('column_aliases must map "table.column" to a list of column names.')
         if any(d.get("join") and d["join"] not in self.joins for d in self.dimensions.values()):
             raise QueryError("Dimension references an unknown join.")
+        governance = spec.get("governance") or {}
+        status = "draft" if spec.get("draft") or not governance else governance.get("status")
+        if status not in STATUSES:
+            raise QueryError(f"governance.status must be one of {', '.join(STATUSES)}.")
+        if status != "draft":
+            problems = contract_problems(spec)
+            if problems:
+                raise QueryError("The model's contracts are incomplete: " + "; ".join(problems[:5]) + ".")
+        self.status = status
+        self.definitions = definitions_hash(spec)
+        self.version = f"{governance.get('version') or 'unversioned'}+{self.definitions}"
+        # Definitions edited since the version was reviewed: answers still run, but the change needs review.
+        self.review_pending = status != "draft" and governance.get("reviewed_definitions") != self.definitions
 
     @classmethod
     def load(cls, path: Path, dialect: Dialect | None = None) -> "SemanticModel":
@@ -243,6 +330,10 @@ class SemanticModel:
             raise QueryError("order_dir must be 'asc' or 'desc'.")
         valid_order = set(q.metrics) | set(q.dimensions) | {"period"}
         if q.order_by is not None and q.order_by not in valid_order:
+            # A field the model doesn't have is refused; one it has but this query no longer shows (an edit removed
+            # it) falls back to the default order, which the answer states.
+            if q.order_by not in set(self.metrics) | set(self.dimensions) | {"period"}:
+                raise QueryError(f"Unknown sort field '{q.order_by}'.")
             q.order_by = None
         if q.limit is not None:
             q.limit = max(1, min(int(q.limit), MAX_LIMIT))
