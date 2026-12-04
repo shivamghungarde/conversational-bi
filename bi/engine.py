@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import threading
 import time
 import sqlite3
@@ -10,7 +11,7 @@ import os
 from functools import wraps
 from pathlib import Path
 
-from . import explain, narrate, sqlguard
+from . import explain, health, narrate, sqlguard
 from .llm import LocalInterpreter
 from .parser import RuleParser, default_trend_range, _add_months, _month_start, _quarter_start
 from .semantic import QueryError, SemanticModel, SemanticQuery, TimeRange, run
@@ -23,6 +24,19 @@ VALUES_TTL = 60  # seconds before re-reading dimension values from a live databa
 _LOG_LOCK = threading.Lock()
 
 
+GENERIC_SOURCE_ERROR = "The data or query could not be read. Check its structure and source schema."
+HEALTH_INTERVAL = float(os.environ.get("BI_HEALTH_INTERVAL", "300"))  # seconds between automatic re-checks; 0: off
+log = logging.getLogger("bi.health")
+
+
+class SourceFailure(Exception):
+    """The database refused a governed query: re-check the model once the snapshot is closed."""
+
+    def __init__(self, q, started: float):
+        super().__init__("source failure")
+        self.q, self.started = q, started
+
+
 def guarded(snapshot=False):
     def decorate(fn):
         @wraps(fn)
@@ -32,8 +46,10 @@ def guarded(snapshot=False):
                     with self.source.snapshot():
                         return fn(self, *args, **kwargs)
                 return fn(self, *args, **kwargs)
+            except SourceFailure as failure:
+                return self._after_failure(failure)
             except (ValueError, TypeError, AttributeError, KeyError, OverflowError, sqlite3.Error) as exc:
-                message = str(exc) if isinstance(exc, (QueryError, ValueError)) else "The data or query could not be read. Check its structure and source schema."
+                message = str(exc) if isinstance(exc, (QueryError, ValueError)) else GENERIC_SOURCE_ERROR
                 return {"ok": False, "error": message, "elapsed_ms": 0}
         return wrapped
     return decorate
@@ -42,14 +58,162 @@ def guarded(snapshot=False):
 class Engine:
     def __init__(self, dataset_id: str, model: SemanticModel, source, log_path: Path | None = None):
         self.id = dataset_id
+        self.base_model = model  # as written; self.model may read renamed columns under their new names
         self.model = model
+        self.renames: dict = {}
+        self._working = None
+        self._retry = threading.local()
         self.source = source
         self.log_path = log_path
         self._log_lock = threading.Lock()
         self._values_lock = threading.Lock()
         self._values_key = None
+        self.health = None
+        self._health_lock = threading.Lock()
+        self._health_at = 0.0
+        self._health_version = None
         self._refresh_values(force=True)
+        self.check_health()
         self.source.close()
+
+    # ---- model health ------------------------------------------------------
+    def _snapshot_path(self):
+        return self.log_path.parent / "health" / f"{self.id}.schema.json" if self.log_path else None
+
+    def _renames_path(self):
+        return self.log_path.parent / "health" / f"{self.id}.renames.json" if self.log_path else None
+
+    def _remembered(self) -> dict:
+        path = self._renames_path()
+        try:
+            return json.loads(path.read_text()) if path and path.exists() else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _remember(self, renames: dict) -> None:
+        """Keep learned renames, so they still apply after the new schema becomes the baseline."""
+        path = self._renames_path()
+        known = self._remembered()
+        merged = dict(known)
+        for (table, old), new in renames.items():
+            merged[f"{table}.{old}"] = [new] + [c for c in known.get(f"{table}.{old}", []) if c != new]
+        if path and merged != known:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(merged, indent=1))
+
+    def check_health(self, accept: bool = False) -> dict:
+        """Does the model still match the database? Also the baseline for spotting schema changes.
+        Never raises: a check that can't run is itself reported."""
+        with self._health_lock:
+            path = self._snapshot_path()
+            active, renames = self.model, self.renames
+            try:
+                active, report, renames = health.resolve(self.base_model, self.source, health.load_snapshot(path),
+                                                         self._remembered())
+                self._remember(renames)
+                health.save_snapshot(path, report, accept=accept)
+            except Exception as exc:
+                report = {"ok": True, "errors": 0, "warnings": 1, "broken": {}, "schema": {}, "findings": [
+                    {"level": health.WARNING, "kind": "check", "item": "health",
+                     "message": f"The model health check couldn't run: {health._reason(exc)}"}]}
+            if renames != self.renames:
+                self.model, self.renames = active, renames
+                self._values_key = None  # re-read breakdown values (and rebuild the parser) under the new names
+            self._working = None
+            before = {f["message"] for f in (self.health or {}).get("findings", [])}
+            for f in report["findings"]:
+                if f["message"] not in before:  # log each problem once, not on every re-check
+                    (log.error if f["level"] == health.ERROR else log.warning)("%s: %s", self.id, f["message"])
+            if self.health and not self.health.get("ok") and report["ok"]:
+                log.warning("%s: the semantic model matches the database again", self.id)
+            self.health = report
+            self._health_at = time.monotonic()
+            try:
+                self._health_version = self.source.version()
+            except Exception:
+                self._health_version = None
+            return report
+
+    def maybe_check_health(self) -> None:
+        """Re-check when the data file changed or the interval passed, so drift is caught while running."""
+        try:
+            changed = self.source.version() != self._health_version
+        except Exception:
+            changed = True
+        due = HEALTH_INTERVAL > 0 and time.monotonic() - self._health_at >= HEALTH_INTERVAL
+        if changed or due:
+            self.check_health()
+            if not getattr(self.source._local, "in_snapshot", False):
+                self.source.close()  # the check may run on a request thread; don't keep its connection
+
+    def health_summary(self) -> dict:
+        h = self.health or {}
+        return {k: h.get(k) for k in ("ok", "checked_at", "errors", "warnings", "findings")}
+
+    def _after_failure(self, failure: SourceFailure) -> dict:
+        """A governed query failed in the database: re-check the model. If the check found a way to keep
+        answering (a renamed column to follow, a broken breakdown to leave out), try once more; otherwise
+        say plainly what needs review."""
+        before = (self.renames, json.dumps((self.health or {}).get("broken"), sort_keys=True, default=str))
+        self.check_health()
+        after = (self.renames, json.dumps((self.health or {}).get("broken"), sort_keys=True, default=str))
+        blocked = self._needs_review(failure.q, partial=True)  # broken breakdowns are left out on the retry
+        if not blocked and after != before and not getattr(self._retry, "active", False):
+            self._retry.active = True
+            try:
+                return self.query(failure.q, started=failure.started)
+            finally:
+                self._retry.active = False
+        return {"ok": False, "error": blocked or GENERIC_SOURCE_ERROR, "needs_review": bool(blocked),
+                "elapsed_ms": _ms(failure.started)}
+
+    def _dropped_breakdowns(self, q: SemanticQuery) -> list:
+        """Breakdowns the question asks for that no longer match the database: (name, label)."""
+        broken = ((self.health or {}).get("broken") or {}).get("dimensions", {})
+        return [(d, self.model.dimensions[d]["label"]) for d in q.dimensions if d in broken]
+
+    def _working_model(self) -> SemanticModel:
+        """The model without broken breakdowns, for driver analysis, which tries every breakdown."""
+        broken = ((self.health or {}).get("broken") or {}).get("dimensions", {})
+        if not any(d in broken for d in self.model.dimensions):
+            return self.model
+        if self._working is None:
+            spec = dict(self.model.spec, dimensions=[d for d in self.model.spec["dimensions"] if d["name"] not in broken])
+            self._working = SemanticModel(spec, self.model.dialect)
+        return self._working
+
+    def _rename_notes(self, q: SemanticQuery) -> list:
+        """One note per renamed column this answer read under its new name."""
+        notes = []
+        if not self.renames:
+            return notes
+        used = [self.base_model.metrics[m] for m in q.metrics] + [
+            self.base_model.dimensions[d] for d in list(q.dimensions) + [f.dimension for f in q.filters]]
+        if q.time_range or q.time_grain or q.compare:
+            used.append(self.base_model.time or {})
+        refs = {(a, c) for item in used for a, _, c in health.COLUMN_REF.findall(item.get("sql") or "")}
+        aliases = health._aliases(self.base_model)
+        for (table, old), new in sorted(self.renames.items()):
+            if any(aliases.get(a) == table and c == old for a, c in refs):
+                notes.append(f"Read {table}.{new} in place of {table}.{old}, which was renamed in the database; "
+                             "the semantic model should be updated.")
+        return notes
+
+    def _needs_review(self, q: SemanticQuery, partial: bool = False) -> str | None:
+        """A plain message when the question uses a definition the last health check found broken.
+        With partial=True, broken breakdowns don't block: the answer leaves them out instead."""
+        broken = (self.health or {}).get("broken") or {}
+        used = [("metrics", m, self.model.metrics[m]["label"]) for m in q.metrics]
+        used += [("dimensions", d, self.model.dimensions[d]["label"])
+                 for d in ([] if partial else list(q.dimensions)) + [f.dimension for f in q.filters]]
+        t = self.model.time
+        if t and t.get("name") in broken.get("dimensions", {}) and (q.time_range or q.time_grain or q.compare):
+            used.insert(0, ("dimensions", t["name"], "Dates"))
+        for group, name, label in used:
+            if name in broken.get(group, {}):
+                return (f"{label} can't be answered right now: its definition no longer matches the database "
+                        f"({broken[group][name]}). The semantic model needs review.")
+        return None
 
     # ---- metadata ----------------------------------------------------------
 
@@ -63,12 +227,12 @@ class Engine:
                 return
             values = {}
             for name, d in self.model.dimensions.items():
-                sql = f"SELECT DISTINCT {d['sql']} FROM {self.model.spec['base_table']} {self.model.spec['base_alias']}"
-                for j in self.model._with_requirements({d["join"]} if d.get("join") else set()):
-                    spec = self.model.joins[j]
-                    sql += f" {'LEFT JOIN' if spec.get('type') == 'left' else 'JOIN'} {spec['table']} {spec['alias']} ON {spec['on']}"
-                sql += " LIMIT 2001"
-                fetched = self.source.con.execute(sql).fetchall()
+                sql = (f"SELECT DISTINCT {d['sql']} "
+                       + self.model.from_clause({d["join"]} if d.get("join") else ()) + " LIMIT 2001")
+                try:
+                    fetched = health._run(self.source.con, sql)
+                except Exception:  # a renamed or dropped column: the health check reports it
+                    fetched = []
                 values[name] = sorted((v for (v,) in fetched[:2000] if v is not None),
                                       key=str)
             self.dimension_values = values
@@ -81,7 +245,7 @@ class Engine:
         cat = self.model.catalog()
         for d in cat["dimensions"]:
             d["values"] = [str(v) for v in self.dimension_values.get(d["name"], [])][:200]
-        cat.update(id=self.id, llm_enabled=self.llm.available, llm_error=self.llm.error,
+        cat.update(id=self.id, llm_enabled=self.llm.available, llm_error=self.llm.error, health=self.health_summary(),
                    source=self.source.type_word, freshness=self.freshness())
         return cat
 
@@ -111,6 +275,7 @@ class Engine:
     def ask(self, question: str, context: dict | None = None, clarifications: dict | None = None,
             today: dt.date | None = None) -> dict:
         started = time.perf_counter()
+        self.maybe_check_health()
         self._refresh_values()
         today = today or dt.date.today()
         ctx = SemanticQuery.from_dict(context) if context else None
@@ -179,12 +344,23 @@ class Engine:
         if q.compare and not q.time_range:
             q.time_range = TimeRange(dt.date(today.year, 1, 1).isoformat(),
                                      (today + dt.timedelta(days=1)).isoformat(), "Year to date")
+        dropped = []
         try:
             q = self.model.validate(q)
+            blocked = self._needs_review(q, partial=True)
+            if blocked:
+                return {"ok": False, "error": blocked, "needs_review": True, "elapsed_ms": _ms(started)}
+            dropped = self._dropped_breakdowns(q)
+            if dropped:  # answer without the broken breakdowns rather than not at all
+                gone = {d for d, _ in dropped}
+                q.dimensions = [d for d in q.dimensions if d not in gone]
+                q = self.model.validate(q)
             ran = time.perf_counter()
             result = run(self.model, self.source.con, q)
         except (QueryError, ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc), "elapsed_ms": _ms(started)}
+        except Exception as exc:  # the database refused it: a renamed column, a dropped table, a lost connection
+            raise SourceFailure(q, started) from exc
         steps = []
         _step(steps, "Matched the semantic model", self._reading(q))
         _step(steps, "Compiled SQL", f"{_plural(len(result['sql']), 'parameterized statement')} from the governed "
@@ -193,6 +369,16 @@ class Engine:
                                                              + (" · live data, no cache" if self.source.live else ""))
         freshness = self.freshness()
         answer = narrate.answer(self.model, q, result)
+        if dropped:
+            labels = [label.lower() for _, label in dropped]
+            answer += (f" I couldn't split it by {narrate._join(labels)}: "
+                       f"{'that field no longer matches' if len(labels) == 1 else 'those fields no longer match'} "
+                       "the database, so the semantic model needs review.")
+            _step(steps, "Left out a broken breakdown", f"{narrate._join(labels).capitalize()} no longer matches the "
+                                                        "database; answered without it")
+        followed = self._rename_notes(q)
+        if followed:
+            _step(steps, "Followed a renamed column", " ".join(followed))
         coverage = freshness.get("coverage") or {}
         empty = all(r.get(m) is None for r in result["rows"] for m in q.metrics)  # also "one row of blanks"
         if empty and coverage.get("from"):
@@ -215,7 +401,8 @@ class Engine:
             "freshness": freshness,
             "steps": steps + [{"title": "Wrote the answer", "detail": "Plain-English template filled from the result; "
                                                                       "no language model"}],
-            "notes": (["Only the first groups are displayed; totals include all matching data."] if result.get("truncated") else [])
+            **({"partial": {"left_out": [d for d, _ in dropped]}} if dropped else {}),
+            "notes": followed + (["Only the first groups are displayed; totals include all matching data."] if result.get("truncated") else [])
                      + (["Draft import: review metric aggregation and units before business use."] if self.model.spec.get("draft") else []),
             "elapsed_ms": _ms(started),
         }
@@ -224,10 +411,18 @@ class Engine:
     def explain(self, q: SemanticQuery, claimed: str | None, today: dt.date, started: float) -> dict:
         try:
             q = self.model.validate(q)
+            blocked = self._needs_review(q, partial=True)
+            if blocked:
+                return {"ok": False, "error": blocked, "needs_review": True, "elapsed_ms": _ms(started)}
+            if self._dropped_breakdowns(q):
+                gone = {d for d, _ in self._dropped_breakdowns(q)}
+                q.dimensions = [d for d in q.dimensions if d not in gone]
             ran = time.perf_counter()
-            res = explain.analyse(self.model, self.source.con, q, claimed=claimed, today=today)
+            res = explain.analyse(self._working_model(), self.source.con, q, claimed=claimed, today=today)
         except (QueryError, ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc), "elapsed_ms": _ms(started)}
+        except Exception as exc:
+            raise SourceFailure(q, started) from exc
         chips = narrate.describe(self.model, q)
         chips = [c for c in chips if c["kind"] != "compare"] + [{
             "kind": "explain", "label": f"Why: {res['current']['range']['label'] or 'this period'} vs "
@@ -245,7 +440,9 @@ class Engine:
                                                                       "compare": q.compare}}
                          for r in res["ranking"][:3]],
             freshness=self.freshness(),
-            notes=[],
+            notes=self._rename_notes(q) + (
+                [f"Left out {narrate._join(sorted(self.model.dimensions[d]['label'].lower() for d in self.model.dimensions if d not in self._working_model().dimensions))}"
+                 ": no longer matches the database"] if self._working_model() is not self.model else []),
             elapsed_ms=_ms(started),
         )
         split = "rate and mix" if res.get("decomposition") == "rate_mix" else "contribution"

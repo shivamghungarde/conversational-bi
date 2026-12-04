@@ -41,7 +41,10 @@ class Registry:
     def listing(self) -> list:
         with self.lock:
             engines = list(self.engines.values())
-        return [dict(router.info(e), freshness=e.freshness(), measures=len(e.model.metrics)) for e in engines]
+        for e in engines:
+            e.maybe_check_health()  # the app polls this list, so drift is noticed even when nobody asks
+        return [dict(router.info(e), freshness=e.freshness(), measures=len(e.model.metrics), health=e.health_summary())
+                for e in engines]
 
     def ask(self, body: dict) -> dict:
         """Answer from the chosen source, or route the question when the user picked "Auto"."""

@@ -54,7 +54,8 @@ def infer(table: str, columns: list, label: str, row_count: int) -> dict:
                             "synonyms": [words, f"total {words}"]})
             continue
         # text (or id-like numbers): a dimension if it groups rows, a distinct count otherwise
-        if c["distinct"] and (c["distinct"] <= 500 or c["distinct"] <= row_count * 0.5):
+        grouped = bool(c["distinct"] and (c["distinct"] <= 500 or c["distinct"] <= row_count * 0.5))
+        if grouped:
             dimensions.append({"name": name, "label": c["label"], "plural": _plural(words), "sql": col,
                                "join": None, "synonyms": [words, _plural(words)]})
         if ID_LIKE.search(name) or c["distinct"] > 500:
@@ -63,7 +64,9 @@ def infer(table: str, columns: list, label: str, row_count: int) -> dict:
                             "sql": f"COUNT(DISTINCT {col})", "format": "number", "additive": False,
                             "description": f"Distinct values of {c['label']}.",
                             "synonyms": [f"number of {_words(base)}s", f"{_words(base)} count",
-                                         f"how many {_words(base)}s"]})
+                                         f"how many {_words(base)}s"],
+                            # "orders and customers by region" counts this column instead of grouping by it
+                            **({"counts": name} if grouped else {})})
 
     metrics.append({"name": "row_count", "label": "Records", "sql": "COUNT(*)", "format": "number", "additive": True,
                     "description": "Number of rows.", "synonyms": ["records", "rows", "record count", "entries",

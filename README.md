@@ -83,6 +83,48 @@ Uploaded files are stored in `data/synthetic/uploads/`. Imports require `X-Data-
 
 Old `data/uploads/` files are not automatically loaded or labelled synthetic. Re-import mock files through the UI. This declaration does not inspect files for personal data: use fabricated records only. The current profile rejects `BI_DATA_CLASSIFICATION` values other than `synthetic`.
 
+### Model health check
+
+When a source connects, the agent checks its semantic model against the database. All checks are read-only:
+
+- every metric, breakdown, join, the time field and the freshness query still runs
+- every join to a lookup table still finds **one row per key**. A repeated key would multiply rows and inflate totals
+- columns that metrics add up still hold numbers (SQLite and CSV/Excel caches would add up text as zero)
+- each table's columns are compared with the last accepted snapshot (`<BI_DATA_DIR>/health/<source>.schema.json`), so
+  renamed, dropped, retyped or new columns are reported
+
+It runs again **while the app is running**: every `BI_HEALTH_INTERVAL` seconds (default 300, `0` turns the timer off),
+whenever a CSV/Excel source changes, and straight after the database refuses a governed query. Each new problem
+is logged once, and recovery is logged too.
+
+**Questions keep running through simple changes:**
+
+- **Renamed columns are followed.** A column the model uses that has disappeared is read under its new name when
+  the model declares it (`"column_aliases": {"clients.industry": ["sector"]}`), when an earlier check learned it,
+  or when exactly one new column in the same table has the same type and the same values. Values are compared as
+  12-character hashes of a sample, never stored as data. A question that fails mid-run because of a rename is
+  re-checked and answered in the same request. Each answer that relies on a rename says so, until the model is
+  updated. If two columns could match, nothing is guessed.
+- **A broken breakdown is left out, not fatal.** "Revenue by industry and practice" answers by practice and says
+  *"I couldn't split it by industry: that field no longer matches the database."* "Why" questions skip the broken
+  breakdown. A broken **filter** or **metric** still blocks, because answering without it would give a different
+  number.
+
+A broken definition doesn't stop the source from loading. Questions that use it get a plain "the semantic model needs
+review" message, and everything else keeps working. A broken date field blocks only questions with dates. The header
+dot turns red and the source list names what broke. Warnings (schema changes that break nothing yet) don't block
+answers. New columns are reported once and accepted. Removed or retyped columns keep being reported until someone
+reviews the model and accepts the new schema. A broken model is never accepted. A join that is meant to repeat keys can
+be declared `"cardinality": "many"`.
+
+Run it on a schedule or before a release (exit code 1 when anything is broken):
+
+```bash
+.venv/bin/python -m bi.health                     # every connected source
+.venv/bin/python -m bi.health delivery            # one source
+.venv/bin/python -m bi.health --accept delivery   # after reviewing a schema change: make it the new baseline
+```
+
 ### Configuration
 
 | Variable | Default | Purpose |
@@ -94,6 +136,7 @@ Old `data/uploads/` files are not automatically loaded or labelled synthetic. Re
 | `BI_LIVE` / `BI_LIVE_INTERVAL` | `1` / `8` | Demo live feed of late timesheets, and seconds between batches |
 | `BI_LOCAL_LLM_URL` / `BI_LOCAL_LLM_MODEL` | off | Optional **self-hosted** model (Ollama, vLLM, LM Studio) for unusual phrasings. Private-network addresses only. **Tested against a stand-in OpenAI-compatible server only**; no real local model was available while building. |
 | `BI_SQL_FALLBACK` | `1` | With a local model set, questions the semantic model can't express may get a **guarded draft**: the model writes one SELECT from table and column names (never data rows), it must pass `bi/sqlguard.py` and the database's own checks, runs read-only with a 200-row cap, and is marked **Unverified**. `0` turns this off. |
+| `BI_HEALTH_INTERVAL` | `300` | Seconds between automatic model health checks while running; `0` turns the timer off |
 | `BI_DEMO_POSTGRES_URL` | off | Runs the Superstore demo on PostgreSQL (a URL, or `embedded`) |
 | `PORT` / `BI_HOST` | `8765` / `127.0.0.1` | Where the server listens |
 | `BI_DATA_DIR` | `data/synthetic/` | Demo database, uploads, cache and the question log |
@@ -149,6 +192,7 @@ bi/autosemantic.py  draft a semantic model from a file's columns
 bi/llm.py           optional on-prem LLM adapter with a private-network guard
 bi/data.py          demo dataset and live timesheet feed
 bi/superstore.py    Superstore sample loader (static snapshot; SQLite or PostgreSQL)
+bi/health.py        model health check: definitions still run, joins stay one-to-one, schema changes
 bi/sqlguard.py      safety checks for SQL drafted by the local model (fallback only)
 bi/config.py        immutable synthetic-demo settings
 bi/contracts.py     Pydantic request contracts
@@ -167,6 +211,7 @@ web/                UI (vanilla HTML/CSS/JS, no build step)
 | GET | `/api/samples?dataset=` | | sample questions (shuffled) |
 | GET | `/api/model?dataset=` | | measures, dimensions and values, plus freshness |
 | GET | `/api/freshness?dataset=` | | when the data last changed, coverage |
+| GET | `/api/model/health?dataset=&refresh=` | | the model health check: `ok`, error and warning counts, findings. `refresh=true` runs it again |
 | POST | `/api/ask` | `{dataset, question, context?, context_dataset?, clarifications?}` | `type` of `result`, `explain` or `clarify`, plus the `dataset` that answered. `dataset: "auto"` routes the question to the source whose measures match it, and asks which source to use when several fit. |
 | POST | `/api/query` | `{dataset, query}` | runs a structured query (custom breakdowns) |
 | POST | `/api/upload` | raw file, `X-Filename` and `X-Data-Classification: synthetic` headers | adds a CSV/Excel dataset |
@@ -185,6 +230,7 @@ Run the backend, HTTP/import regressions and frontend behaviour checks before me
 node tests/test_ui.cjs
 .venv/bin/python -m pip install 'ruff>=0.8,<1'
 .venv/bin/ruff check bi tests
+.venv/bin/python -m bi.health
 ```
 
 The GitHub workflow repeats these on Python 3.9, 3.12 and 3.13, and runs a separate synthetic PostgreSQL service.

@@ -248,6 +248,10 @@ dialog li b { color: var(--text); font-weight: 600; }
 .source-card .name::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
 .source-card .status { font-size: 12.5px; color: var(--text-3); }
 .source-card .status.live { color: var(--good); }
+.source-card .health { margin-top: 6px; font-size: 12.5px; font-weight: 600; color: var(--neg); }
+.source-card .health.error { color: var(--bad); }
+.source-card .health ul { margin: 4px 0 0; padding-left: 18px; font-weight: 400; color: var(--text-2); }
+.sources-btn.needs-review .dot, .sources-btn.is-live.needs-review .dot { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .help-upload { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
 .soft-btn {
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); border-radius: 999px;
