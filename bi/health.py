@@ -37,6 +37,7 @@ import sys
 from pathlib import Path
 
 ERROR, WARNING = "error", "warning"
+HEALTHY, DEGRADED, UNHEALTHY, UNKNOWN = "healthy", "degraded", "unhealthy", "unknown"
 NUMERIC_SAMPLE = 5000
 FINGERPRINT_ROWS, FINGERPRINT_VALUES = 2000, 200  # rows sampled per table, distinct values kept per column
 RENAME_OVERLAP = 0.9  # share of a missing column's sampled values a new column must hold to count as the same column
@@ -112,7 +113,7 @@ def check(model, source, previous: dict | None = None, renamed: dict | None = No
                          "message": f"Couldn't read the base table {base}: {_reason(exc)}. Check the connection, "
                                     "permissions and table name."})
         broken["metrics"] = {name: reason for name in model.metrics}
-        return {"ok": False, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        return {"ok": False, "status": UNHEALTHY, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 "errors": 1, "warnings": 0, "findings": findings, "broken": broken, "schema": {}, "fingerprints": {}}
 
     # 1. Every definition still runs.
@@ -233,9 +234,18 @@ def check(model, source, previous: dict | None = None, renamed: dict | None = No
             broken["dimensions"][name] = f"it uses join '{d['join']}'"
 
     errors = sum(f["level"] == ERROR for f in findings)
-    return {"ok": errors == 0, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    status = UNHEALTHY if errors else DEGRADED if findings else HEALTHY
+    return {"ok": errors == 0, "status": status, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "errors": errors, "warnings": len(findings) - errors, "findings": findings,
             "broken": broken, "schema": schema, "fingerprints": fingerprints}
+
+
+def unknown(reason: str) -> dict:
+    """The check itself couldn't run: say so, never report it as healthy."""
+    return {"ok": False, "status": UNKNOWN, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "errors": 1, "warnings": 0, "broken": {}, "schema": {}, "fingerprints": {},
+            "findings": [{"level": ERROR, "kind": "check", "item": "health",
+                          "message": f"The model health check couldn't run, so the model's state is unknown: {reason}"}]}
 
 
 def _fingerprints(con, table: str) -> dict:
@@ -362,7 +372,7 @@ def resolve(model, source, previous: dict | None = None, remembered: dict | None
     if not renames:
         report["findings"] += unsure
         report["warnings"] += len(unsure)
-        return model, report, {}
+        return model, _restate(report, model), {}
     healed = rename_columns(model, renames)
     report = check(healed, source, previous, renamed=renames)
     notes = [{"level": WARNING, "kind": "schema", "item": f"{t}.{old}", "change": "renamed",
@@ -370,7 +380,21 @@ def resolve(model, source, previous: dict | None = None, remembered: dict | None
                          f"the semantic model to the new name."} for (t, old), new in sorted(renames.items())]
     report["findings"] = notes + unsure + report["findings"]
     report["warnings"] += len(notes) + len(unsure)
-    return healed, report, renames
+    return healed, _restate(report, model), renames
+
+
+def _restate(report: dict, model) -> dict:
+    """Add what the check of the database can't see (definitions changed since review), then restate the status:
+    warnings added after the check turn a healthy model into a degraded one."""
+    if getattr(model, "review_pending", False):
+        report["findings"].insert(0, {
+            "level": WARNING, "kind": "review", "item": "definitions",
+            "message": f"The metric definitions changed since version {model.spec['governance'].get('version')} was "
+                       f"reviewed (now {model.definitions}). Review them, then set governance.reviewed_definitions."})
+        report["warnings"] += 1
+    if report["status"] == HEALTHY and report["warnings"]:
+        report["status"] = DEGRADED
+    return report
 
 
 def load_snapshot(path: Path | None) -> dict | None:
@@ -423,7 +447,7 @@ def main(argv: list | None = None) -> int:
                 print(f"{engine.id}: " + ("schema accepted as the new baseline" if report["ok"]
                                           else "not accepted: fix the errors below first"))
             failed |= not report["ok"]
-            status = "OK" if report["ok"] and not report["warnings"] else ("BROKEN" if not report["ok"] else "REVIEW")
+            status = {HEALTHY: "OK", DEGRADED: "REVIEW", UNHEALTHY: "BROKEN", UNKNOWN: "UNKNOWN"}[report["status"]]
             count = lambda n, word: f"{n} {word}{'' if n == 1 else 's'}"
             print(f"{engine.id} ({engine.model.label}): {status} · {count(report['errors'], 'error')}, "
                   f"{count(report['warnings'], 'warning')}")

@@ -358,5 +358,82 @@ class ImportedModelTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+
+class HealthStateTests(HealthTestCase):
+    """A check that couldn't run, or a log that isn't being written, must never look like success."""
+
+    def app(self, *engines):
+        reg = Registry(Settings(data_dir=self.dir, demo=False, live=False))
+        for e in engines:
+            reg.add(e)
+        return TestClient(create_app(reg.settings, reg))
+
+    def test_states(self):
+        e = self.engine()
+        self.assertEqual((e.health["status"], e.health_summary()["status"]), ("healthy", "healthy"))
+        self.alter("ALTER TABLE employees ADD COLUMN badge TEXT")
+        self.assertEqual(e.check_health()["status"], "degraded")  # usable, but someone should look
+        self.alter("ALTER TABLE employees DROP COLUMN practice")
+        self.assertEqual(e.check_health()["status"], "unhealthy")
+
+    def test_a_check_that_could_not_run_is_unknown_not_healthy(self):
+        e = self.engine()
+        with patch.object(health, "resolve", side_effect=RuntimeError("boom")), \
+                self.assertLogs("bi.health", "ERROR") as logged:
+            report = e.check_health()
+        self.assertEqual((report["ok"], report["status"]), (False, "unknown"))
+        self.assertGreater(report["errors"], 0)
+        self.assertTrue(any("state is unknown" in line for line in logged.output))
+        with self.app(e) as client:
+            res = client.get("/api/model/health", params={"dataset": "delivery"}).json()
+            self.assertEqual((res["ok"], res["status"]), (False, "unknown"))
+            ready = client.get("/api/ready")
+            self.assertEqual(ready.status_code, 503)
+            self.assertFalse(ready.json()["ready"])
+            self.assertEqual(client.get("/api/health").status_code, 200)  # liveness: the process still answers
+
+    def test_readiness_follows_model_health(self):
+        e = self.engine()
+        with self.app(e) as client:
+            res = client.get("/api/ready")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["sources"][0]["status"], "healthy")
+            self.alter("ALTER TABLE employees ADD COLUMN badge TEXT")
+            e._health_at -= 10_000
+            self.assertEqual(client.get("/api/ready").status_code, 200)  # degraded still serves
+            self.alter("ALTER TABLE employees DROP COLUMN practice")
+            e._health_at -= 10_000
+            res = client.get("/api/ready")
+            self.assertEqual(res.status_code, 503)
+            self.assertEqual(res.json()["sources"][0]["status"], "unhealthy")
+
+    def test_a_log_that_is_not_written_is_reported(self):
+        e = self.engine()
+        e.ask("Revenue by practice last quarter", today=TODAY)
+        self.assertEqual(e.audit["status"], "ok")
+        blocker = self.dir / "not-a-folder"
+        blocker.write_text("")
+        good, e.log_path = e.log_path, blocker / "query_log.jsonl"  # the log's folder can't be created
+        with self.assertLogs("bi.health", "ERROR"):
+            res = e.ask("Revenue by practice last quarter", today=TODAY)
+        self.assertTrue(res["ok"])  # the answer still comes back
+        self.assertEqual((e.audit["status"], e.audit["failed_writes"]), ("failing", 1))
+        with self.app(e) as client:
+            ready = client.get("/api/ready")
+            self.assertEqual(ready.status_code, 503)
+            self.assertEqual(ready.json()["sources"][0]["audit"]["status"], "failing")
+            self.assertEqual(client.get("/api/model/health").json()["audit"]["status"], "failing")
+        e.log_path = good
+        with self.assertLogs("bi.health", "WARNING") as logged:
+            e.ask("Revenue by practice last quarter", today=TODAY)
+        self.assertEqual(e.audit["status"], "ok")
+        self.assertTrue(any("written again" in line for line in logged.output))
+
+    def test_no_log_configured_is_disabled_not_ok(self):
+        e = Engine("delivery", SemanticModel.load(MODEL), SQLiteSource(self.db), None)
+        self.engines.append(e)
+        self.assertEqual(e.audit["status"], "disabled")
+
+
 if __name__ == "__main__":
     unittest.main()

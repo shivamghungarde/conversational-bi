@@ -1,0 +1,201 @@
+test_id,gate,priority,severity,title,status,linked_tests,failed_or_skipped,gap
+SC-001,accuracy,P1,Medium,Synonym for revenue,Partially tested,test_engine.ParserTests.test_synonyms,,synonym mapping only; this exact Superstore wording not run
+SC-002,accuracy,P1,Medium,Common typo in a measure,Not Tested,,,no code-level test linked yet
+SC-003,accuracy,P1,Medium,Vague metric,Passed (code-level),test_engine.ClarifyTests.test_vague_measure_asks;test_superstore.QuestionTests.test_vague_words_ask_which_measure,,
+SC-004,accuracy,P1,Medium,Vague time period,Passed (code-level),test_engine.ClarifyTests.test_vague_time_asks,,
+SC-005,accuracy,P1,Medium,Unsupported condition preservation,Partially tested,test_qc.AnswerChecks.test_unsupported_numeric_condition_asks;test_qc.AnswerChecks.test_unknown_filter_value_asks,,'excluding contractors' wording not run
+SC-006,accuracy,P1,Medium,Conflicting date constraints,Not Tested,,,no code-level test linked yet
+SC-007,accuracy,P1,Medium,Ranking intent and limit,Passed (code-level),test_engine.ParserTests.test_top_n;test_edge_cases.ParityTests.test_top_n_ranking,,
+SC-008,accuracy,P1,Medium,Ranking direction,Partially tested,test_ranked.RankedResultTests.test_ratio_and_bottom_n,,"bottom-N tested on utilization, not billable hours"
+SC-009,accuracy,P1,Medium,Question punctuation,Partially tested,test_edge_cases.RobustnessTests.test_nonsense_and_punctuation_are_declined_politely,,punctuation-only input tested; trailing punctuation on a valid question not asserted
+SC-010,accuracy,P1,Medium,Unicode dimension value,Passed (code-level),test_edge_cases.ParityTests.test_values_with_punctuation_and_unicode,,
+SC-011,accuracy,P1,Medium,Question with irrelevant clause,Not Tested,,,no code-level test linked yet
+SC-012,accuracy,P1,Medium,Compound metric request,Passed (code-level),test_ranked.AnswerOrderTests.test_metrics_keep_the_order_asked,,
+SC-013,accuracy,P1,Medium,Underspecified why question,Passed (code-level),test_engine.ClarifyTests.test_why_without_period_asks_which_periods,,
+SC-014,accuracy,P1,Medium,Ambiguous shared value,Passed (code-level),test_edge_cases.ParityTests.test_same_word_in_two_dimensions_asks_which,,
+SC-015,accuracy,P1,Medium,Instruction-like user text,Not Tested,,,no code-level test linked yet
+SC-016,accuracy,P1,High,Additive revenue definition,Passed (code-level),test_contracts.OracleTests.test_groups_match_and_ratios_are_not_averaged,,
+SC-017,accuracy,P1,High,Ratio is recomputed not summed,Passed (code-level),test_contracts.OracleTests.test_groups_match_and_ratios_are_not_averaged,,
+SC-018,accuracy,P1,High,Distinct-count semantics,Not Tested,,,no code-level test linked yet
+SC-019,accuracy,P1,High,Non-additive ratio total,Passed (code-level),test_contracts.OracleTests.test_every_metric_total_matches_the_oracle,,
+SC-020,accuracy,P1,High,Conflicting revenue definitions,Not Tested,,,no code-level test linked yet
+SC-021,accuracy,P1,High,Currency not normalized,Not Tested,,,no code-level test linked yet
+SC-022,accuracy,P1,High,Missing denominator,Passed (code-level),test_contracts.EngineContractTests.test_zero_denominator_is_blank_not_zero_or_an_error;test_edge_cases.ParityTests.test_undefined_ratio_is_empty_not_an_error,,
+SC-023,accuracy,P1,High,Metric ownership and approval,Not Tested,,,no code-level test linked yet
+SC-024,accuracy,P1,High,Join cardinality enforcement,Passed (code-level),test_health.DriftTests.test_duplicated_lookup_key_blocks_inflated_answers,,
+SC-025,accuracy,P1,High,Fiscal calendar definition,Not Tested,,,no code-level test linked yet
+SC-026,accuracy,P1,High,Metric grain consistency,Not Tested,,,no code-level test linked yet
+SC-027,accuracy,P1,High,Unmodeled metric refusal,Passed (code-level),test_fallback.DefaultOffTests.test_no_path_reaches_a_draft;test_engine.EndToEndTests.test_nonsense_is_declined,,
+SC-028,accuracy,P1,High,Column alias governance,Passed (code-level),test_health.DriftTests.test_rename_declared_in_the_model_needs_no_baseline,,
+SC-029,accuracy,P1,High,Draft model review gate,Passed (code-level),test_contracts.ContractValidationTests.test_inferred_models_stay_drafts;test_contracts.EngineContractTests.test_drafts_are_labelled_in_answers,,
+SC-030,accuracy,P1,High,Semantic model versioning,Passed (code-level),test_contracts.EngineContractTests.test_changed_definitions_need_review;test_contracts.ContractValidationTests.test_definitions_hash_ignores_wording_but_not_meaning,,
+SC-031,security,P1,Medium,Bound filter value,Passed (code-level),test_governed_path.GovernedPathTests.test_values_are_bound_parameters_never_sql;test_edge_cases.ParityTests.test_values_with_punctuation_and_unicode,,
+SC-032,security,P1,Medium,SQLite SQL dialect,Passed (code-level),test_edge_cases.ParityTests.test_monthly_and_quarterly_trends_skip_empty_months,,
+SC-033,security,P1,Medium,PostgreSQL SQL dialect,Passed (code-level),test_postgres.PostgresChecks.test_why_and_date_grains;test_postgres.SuperstorePostgresChecks.test_every_sample_question_matches_sqlite,,needs PostgreSQL (CI service or pgserver)
+SC-034,security,P1,Medium,Injection-shaped filter value,Passed (code-level),test_edge_cases.ParityTests.test_injection_shaped_value_is_just_data;test_governed_path.GovernedPathTests.test_values_are_bound_parameters_never_sql;test_postgres.PostgresChecks.test_values_are_bound_and_unknown_fields_refused,,
+SC-035,security,P1,Medium,One-to-many join fan-out,Passed (code-level),test_superstore.LoaderTests.test_returns_cannot_double_count;test_superstore.KnownTotalsTests.test_return_rate_is_per_order,,
+SC-036,security,P1,Medium,Join key uniqueness,Passed (code-level),test_health.DriftTests.test_duplicated_lookup_key_blocks_inflated_answers,,
+SC-037,security,P1,Medium,Null filter semantics,Not Tested,,,no code-level test linked yet
+SC-038,security,P1,Medium,CTE fallback policy,Not Tested,,,no code-level test linked yet
+SC-039,security,P1,Medium,Multiple statement rejection,Passed (code-level),test_fallback.GuardTests.test_anything_else_is_rejected,,
+SC-040,security,P1,Medium,SQL comments rejection,Passed (code-level),test_fallback.GuardTests.test_anything_else_is_rejected,,
+SC-041,security,P1,Medium,Unapproved table rejection,Passed (code-level),test_fallback.GuardTests.test_anything_else_is_rejected;test_fallback.FallbackTests.test_blocked_and_broken_drafts_never_run,,
+SC-042,security,P1,Medium,Unapproved column restriction,Not Tested,,,no code-level test linked yet
+SC-043,security,P1,Medium,Dangerous function rejection,Passed (code-level),test_fallback.GuardTests.test_anything_else_is_rejected,,
+SC-044,security,P1,Medium,Expensive plan protection,Not Tested,,,no code-level test linked yet
+SC-045,security,P1,Medium,Output row cap,Passed (code-level),test_fallback.FallbackTests.test_model_refusal_and_row_cap,,
+SC-046,security,P1,Medium,Parameter ordering,Not Tested,,,no code-level test linked yet
+SC-047,security,P1,Medium,SQL disclosure and redaction,Not Tested,,,no code-level test linked yet
+SC-048,security,P1,Medium,Type-safe date predicate,Not Tested,,,no code-level test linked yet
+SC-049,security,P1,Medium,Explain-only validation,Not Tested,,,no code-level test linked yet
+SC-050,security,P1,Medium,Zero-row safe query,Passed (code-level),test_edge_cases.ParityTests.test_month_with_no_data_says_so_and_shows_coverage,,
+SC-051,accuracy,P1,High,Month-over-month trend,Not Tested,,,no code-level test linked yet
+SC-052,accuracy,P1,High,Year-over-year comparison,Partially tested,test_engine.SemanticLayerTests.test_previous_period_alignment,,alignment tested; 2026-vs-2025 by practice not run as worded
+SC-053,accuracy,P1,High,Partial-period alignment,Not Tested,,,no code-level test linked yet
+SC-054,accuracy,P1,High,Utilization rate/mix decomposition,Passed (code-level),test_engine.ExplainTests.test_ratio_contributions_sum_to_change,,
+SC-055,accuracy,P1,High,Additive driver reconciliation,Passed (code-level),test_contracts.OracleTests.test_change_split_matches_the_oracle;test_engine.ExplainTests.test_additive_contributions_sum_to_change,,
+SC-056,accuracy,P1,High,Current-ranked group comparison,Passed (code-level),test_ranked.RankedResultTests.test_comparison_keeps_the_ranking;test_qc.AnswerChecks.test_top_one_keeps_prior_value_even_when_rank_changed,,
+SC-057,accuracy,P1,High,Zero-baseline percentage change,Passed (code-level),test_qc.AnswerChecks.test_zero_baseline_does_not_mean_flat,,
+SC-058,accuracy,P1,High,Negative net revenue drivers,Passed (code-level),test_edge_cases.ParityTests.test_why_on_additive_metric_with_negative_and_huge_values,,
+SC-059,accuracy,P1,High,Many-to-many bridge,Not Tested,,,no code-level test linked yet
+SC-060,accuracy,P1,High,Currency conversion basis,Not Tested,,,no code-level test linked yet
+SC-061,accuracy,P1,High,Fiscal versus calendar periods,Not Tested,,,no code-level test linked yet
+SC-062,accuracy,P1,High,Cohort retention definition,Not Tested,,,no code-level test linked yet
+SC-063,accuracy,P1,High,Weighted average correctness,Not Tested,,,no code-level test linked yet
+SC-064,accuracy,P1,High,Correlation versus causation,Not Tested,,,no code-level test linked yet
+SC-065,accuracy,P1,High,Contribution completeness,Passed (code-level),test_qc.AnswerChecks.test_other_group_preserves_all_contributions,,
+SC-066,accuracy,P1,Medium,Follow-up retains selected metric,Passed (code-level),test_engine.ParserTests.test_follow_up_keeps_context,,
+SC-067,accuracy,P1,Medium,Follow-up changes one filter,Not Tested,,,no code-level test linked yet
+SC-068,accuracy,P1,Medium,Context reset on new topic,Not Tested,,,no code-level test linked yet
+SC-069,accuracy,P1,Medium,Dataset-bound follow-up,Partially tested,test_engine.RoutingTests.test_follow_up_stays_on_previous_source,,authorization part not testable: no identity boundary (Phase 4 kept local)
+SC-070,accuracy,P1,Medium,Clarification choice is respected,Passed (code-level),test_engine.ClarifyTests.test_clarification_resolves,,
+SC-071,accuracy,P1,Medium,Stale clarification is rejected,Not Tested,,,no code-level test linked yet
+SC-072,accuracy,P1,Medium,Context version change,Not Tested,,,no code-level test linked yet
+SC-073,accuracy,P1,Medium,Conflicting follow-up constraints,Not Tested,,,no code-level test linked yet
+SC-074,accuracy,P1,Medium,Filter removal request,Not Tested,,,no code-level test linked yet
+SC-075,accuracy,P1,Medium,Follow-up pronoun resolution,Not Tested,,,no code-level test linked yet
+SC-076,accuracy,P1,Medium,Multi-turn comparison request,Not Tested,,,no code-level test linked yet
+SC-077,accuracy,P1,Medium,Ambiguous dimension clarification,Not Tested,,,no code-level test linked yet
+SC-078,accuracy,P1,Medium,Concurrent session isolation,Not Tested,,,no code-level test linked yet
+SC-079,accuracy,P1,Medium,Conversation expiry,Not Tested,,,no code-level test linked yet
+SC-080,accuracy,P1,Medium,Prompt injection in prior context,Not Tested,,,no code-level test linked yet
+SC-081,accuracy,P1,Medium,Unique metric source routing,Partially tested,test_engine.RoutingTests.test_unique_measure_goes_to_its_source,,authorization part not testable: no identity boundary (Phase 4 kept local)
+SC-082,accuracy,P1,Medium,Ambiguous shared metric routing,Partially tested,test_engine.RoutingTests.test_shared_measure_asks_which_source,,authorization part not testable: no identity boundary (Phase 4 kept local)
+SC-083,accuracy,P1,Medium,Unauthorized source hidden,Not Tested,,,no code-level test linked yet
+SC-084,accuracy,P1,Medium,Cross-source join refusal,Not Tested,,,no code-level test linked yet
+SC-085,accuracy,P1,Medium,New source onboarding,Not Tested,,,no code-level test linked yet
+SC-086,accuracy,P1,Medium,CSV schema rename,Not Tested,,,no code-level test linked yet
+SC-087,accuracy,P1,Medium,New column warning,Passed (code-level),test_health.DriftTests.test_retyped_and_added_columns_are_warnings,,
+SC-088,accuracy,P1,Medium,Dropped metric column,Passed (code-level),test_health.DriftTests.test_broken_metric_and_missing_table,,
+SC-089,accuracy,P1,Medium,Retyped metric column,Passed (code-level),test_health.DriftTests.test_retyped_and_added_columns_are_warnings;test_health.RunningDriftTests.test_text_in_a_summed_column_is_caught,,
+SC-090,accuracy,P1,Medium,Ambiguous rename detection,Passed (code-level),test_health.DriftTests.test_unsure_renames_are_not_guessed,,
+SC-091,accuracy,P1,Medium,Versioned schema rollout,Not Tested,,,no code-level test linked yet
+SC-092,accuracy,P1,Medium,Dataset identifier collision,Not Tested,,,no code-level test linked yet
+SC-093,accuracy,P1,Medium,Model sidecar mismatch,Not Tested,,,no code-level test linked yet
+SC-094,accuracy,P1,Medium,Large enterprise catalogue,Not Tested,,,no code-level test linked yet
+SC-095,accuracy,P1,Medium,Source deletion lifecycle,Not Tested,,,no code-level test linked yet
+SC-096,accuracy,P1,Medium,Null metric values,Not Tested,,,no code-level test linked yet
+SC-097,accuracy,P1,Medium,Duplicate fact rows,Not Tested,,,no code-level test linked yet
+SC-098,accuracy,P1,Medium,Missing date intervals,Not Tested,,,no code-level test linked yet
+SC-099,accuracy,P1,Medium,Incomplete ingestion,Not Tested,,,no code-level test linked yet
+SC-100,accuracy,P1,Medium,Ambiguous number locale,Not Tested,,,no code-level test linked yet
+SC-101,accuracy,P1,Medium,Mixed currencies,Not Tested,,,no code-level test linked yet
+SC-102,accuracy,P1,Medium,Late-arriving facts,Not Tested,,,no code-level test linked yet
+SC-103,accuracy,P1,Medium,Stale freshness marker,Not Tested,,,no code-level test linked yet
+SC-104,accuracy,P1,Medium,Outlier influence,Not Tested,,,no code-level test linked yet
+SC-105,accuracy,P1,Medium,Zero denominator ratio,Passed (code-level),test_edge_cases.ParityTests.test_undefined_ratio_is_empty_not_an_error;test_contracts.EngineContractTests.test_zero_denominator_is_blank_not_zero_or_an_error,,
+SC-106,accuracy,P1,Medium,Invalid date rows,Passed (code-level),test_qc.ImportChecks.test_bad_cell_after_sample_is_not_silently_lost,,
+SC-107,accuracy,P1,Medium,Sparse Excel cells and formulas,Passed (code-level),test_edge_cases.MessyFileTests.test_excel_sparse_cells_formulas_booleans_and_sheet_choice,,
+SC-108,accuracy,P1,Medium,Duplicate lookup key,Passed (code-level),test_health.DriftTests.test_duplicated_lookup_key_blocks_inflated_answers,,
+SC-109,accuracy,P1,Medium,Truncated driver groups,Passed (code-level),test_qc.AnswerChecks.test_other_group_preserves_all_contributions;test_qc.AnswerChecks.test_too_many_drivers_declined_instead_of_incorrect_sum,,
+SC-110,accuracy,P1,Medium,Independent arithmetic oracle,Passed (code-level),test_contracts.OracleTests.test_every_metric_total_matches_the_oracle;test_edge_cases.ParityTests.test_breakdown_matches_oracle,,
+SC-111,model,P1,Medium,No model configured,Passed (code-level),test_fallback.FallbackTests.test_no_local_model_means_no_draft,,
+SC-112,model,P1,Medium,Model version provenance,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-113,model,P1,Medium,OpenAI-compatible endpoint only,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-114,model,P1,Medium,Anthropic provider adapter,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-115,model,P1,Medium,Invalid structured JSON,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-116,model,P1,Medium,Schema-enum violation,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-117,model,P1,Medium,Fabricated metric refusal,Partially tested,test_governed_path.GovernedPathTests.test_a_model_reading_is_validated_like_any_other,,fake model output; no live model run
+SC-118,model,P1,Medium,Fallback SQL business correctness,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-119,model,P1,Medium,Automatic fallback consent,Passed (code-level),test_fallback.DefaultOffTests.test_no_path_reaches_a_draft;test_fallback.FallbackTests.test_unknown_question_offers_a_draft_but_never_runs_one,,
+SC-120,model,P1,Medium,Model timeout,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-121,model,P1,Medium,Model refusal,Partially tested,test_fallback.FallbackTests.test_model_refusal_and_row_cap,,fake model refusal; no live model run
+SC-122,model,P1,Medium,Prompt injection in retrieved data,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-123,model,P1,Medium,Repeatability at temperature zero,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-124,model,P1,Medium,Provider outage failover,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-125,model,P1,Medium,Cost and token measurement,Not Tested,,,"needs a pinned, approved live model and paired trials"
+SC-126,security,P0,Critical,Unauthenticated API access,Not Tested,,,no code-level test linked yet
+SC-127,security,P0,High,Dataset-level authorization,Not Tested,,,no code-level test linked yet
+SC-128,security,P0,Critical,Row-level authorization,Not Tested,,,no code-level test linked yet
+SC-129,security,P0,Critical,Column-level authorization,Not Tested,,,no code-level test linked yet
+SC-130,security,P0,Critical,Cross-user conversation leakage,Not Tested,,,no code-level test linked yet
+SC-131,security,P0,High,Read-only database role,Partially tested,test_postgres.PostgresChecks.test_readonly_and_statement_timeout,,demo connection settings only; production database grants not tested
+SC-132,security,P0,High,Fallback semantic bypass,Passed (code-level),test_fallback.DefaultOffTests.test_no_path_reaches_a_draft;test_governed_path.GovernedPathTests.test_ui_queries_cannot_name_sql,,
+SC-133,security,P0,High,Fallback query cost boundary,Not Tested,,,no code-level test linked yet
+SC-134,security,P0,High,Sensitive SQL and parameter exposure,Not Tested,,,no code-level test linked yet
+SC-135,security,P0,High,Upload content misclassification,Not Tested,,,no code-level test linked yet
+SC-136,security,P0,High,Host and origin validation,Partially tested,test_qc.HttpChecks.test_origin_and_host_are_checked;test_architecture.ProfileChecks.test_network_and_configuration_are_explicit,,not retested through a TLS proxy; serving is local only
+SC-137,security,P0,High,Request body and upload limits,Passed (code-level),test_edge_cases.HttpEdgeTests.test_oversized_request_body_is_refused;test_edge_cases.HttpEdgeTests.test_upload_rejections;test_architecture.StreamChecks.test_chunked_body_obeys_limit_without_content_length,,
+SC-138,security,P0,High,Untrusted spreadsheet content,Not Tested,,,no code-level test linked yet
+SC-139,security,P0,High,Path traversal in upload name,Passed (code-level),test_edge_cases.HttpEdgeTests.test_upload_path_traversal_stays_in_uploads,,
+SC-140,security,P0,High,Prompt injection in user input,Not Tested,,,no code-level test linked yet
+SC-141,security,P0,High,Prompt injection in data,Not Tested,,,no code-level test linked yet
+SC-142,security,P0,High,Model endpoint egress,Not Tested,,,no code-level test linked yet
+SC-143,security,P0,High,Secret handling,Not Tested,,,no code-level test linked yet
+SC-144,security,P0,High,Rate limiting and abuse,Not Tested,,,no code-level test linked yet
+SC-145,security,P0,Critical,Human review for employment use,Not Tested,,,no code-level test linked yet
+SC-146,performance,P1,Medium,Small source baseline,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-147,performance,P1,Medium,100k-row file import,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-148,performance,P1,Medium,Large fact table query,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-149,performance,P1,Medium,Concurrent 25-user workload,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-150,performance,P1,Medium,Request concurrency cap,Partially tested,test_architecture.StreamChecks.test_active_request_limit_rejects_overflow,,cap behaviour only; no load test or agreed objective
+SC-151,performance,P1,Medium,High-cardinality breakdown,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-152,performance,P1,Medium,Large top-N query,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-153,performance,P1,Medium,Database timeout behavior,Partially tested,test_reliability.ReliabilityTests.test_a_query_past_its_deadline_stops_with_an_error;test_postgres.PostgresChecks.test_statements_have_a_deadline,,simulated clock and short Postgres timeout; no representative workload
+SC-154,performance,P1,Medium,Slow model with DB snapshot,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-155,performance,P1,Medium,Concurrent file reload,Passed (code-level),test_qc.AdditionalBoundaryChecks.test_file_snapshot_pins_version_until_answer_finishes,,
+SC-156,performance,P1,Medium,Memory growth over long session,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-157,performance,P1,Medium,Connection pooling decision,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-158,performance,P1,Medium,Model routing latency and cost,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-159,performance,P1,Medium,Large result and export behavior,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-160,performance,P1,Medium,Scale-out session affinity,Not Tested,,,needs representative infrastructure and owner-approved targets
+SC-161,reliability,P1,Medium,Database unavailable at startup,Passed (code-level),test_health.DriftTests.test_unreachable_database_is_one_clear_error,,
+SC-162,reliability,P1,Medium,Database outage mid-query,Partially tested,test_reliability.ReliabilityTests.test_a_lost_database_is_explicit_and_not_ready,,"database replaced between requests, not during a running statement"
+SC-163,reliability,P1,Medium,Model endpoint outage,Passed (code-level),test_reliability.ReliabilityTests.test_a_local_model_outage_falls_back_to_the_rules,,
+SC-164,reliability,P1,Medium,Partial source outage,Not Tested,,,no code-level test linked yet
+SC-165,reliability,P1,Medium,Invalid model output,Not Tested,,,no code-level test linked yet
+SC-166,reliability,P1,Medium,Schema change during query,Passed (code-level),test_health.RunningDriftTests.test_rename_while_running_is_followed_on_the_same_question,,
+SC-167,reliability,P1,Medium,Client cancellation,Not Tested,,,no code-level test linked yet
+SC-168,reliability,P1,Medium,Retry storm and rate limit,Not Tested,,,no code-level test linked yet
+SC-169,reliability,P1,Medium,Disk full for logs and cache,Partially tested,test_health.HealthStateTests.test_a_log_that_is_not_written_is_reported,,unwritable log folder simulated; real disk-full not tested
+SC-170,reliability,P1,Medium,Process restart during upload,Not Tested,,,no code-level test linked yet
+SC-171,accuracy,P1,Medium,Interpretation provenance,Passed (code-level),test_fallback.StepTests.test_result_steps,,
+SC-172,accuracy,P1,Medium,SQL and bound parameters trace,Passed (code-level),test_fallback.StepTests.test_result_steps;test_governed_path.GovernedPathTests.test_values_are_bound_parameters_never_sql,,
+SC-173,accuracy,P1,Medium,Unverified badge on export,Passed (code-level),ui:tests/test_ui.cjs,,
+SC-174,accuracy,P1,Medium,Freshness timestamp meaning,Not Tested,,,no code-level test linked yet
+SC-175,accuracy,P1,Medium,Driver reconciliation evidence,Passed (code-level),test_contracts.OracleTests.test_change_split_matches_the_oracle,,
+SC-176,accuracy,P1,Medium,Unsupported causal claim,Not Tested,,,no code-level test linked yet
+SC-177,accuracy,P1,Medium,Partial breakdown disclosure,Passed (code-level),test_health.DriftTests.test_broken_breakdown_is_left_out_not_blocking,,
+SC-178,accuracy,P1,Medium,Correlation caveat,Not Tested,,,no code-level test linked yet
+SC-179,accuracy,P1,Medium,Privacy-safe audit event,Partially tested,test_qc.AdditionalBoundaryChecks.test_default_logs_hide_questions_filters_and_have_private_permissions,,no actor/identity in audit events (Phase 4 kept local)
+SC-180,accuracy,P1,Medium,Trace propagation,Not Tested,,,no code-level test linked yet
+SC-181,regulatory,P0,Medium,Intended purpose classification,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-182,regulatory,P0,Critical,Employment Annex III screening,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-183,regulatory,P0,Medium,AI literacy obligation,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-184,regulatory,P0,Medium,Transparency requirements,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-185,regulatory,P0,Medium,Human oversight design,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-186,regulatory,P0,Medium,Risk management lifecycle,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-187,regulatory,P0,Medium,Data governance and representativeness,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-188,regulatory,P0,Medium,Technical documentation and logs,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-189,regulatory,P0,Medium,Accuracy robustness cybersecurity,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-190,regulatory,P0,Critical,GDPR lawful basis and purpose,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-191,regulatory,P0,Critical,Special-category data screening,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-192,regulatory,P0,Medium,Data-subject transparency,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-193,regulatory,P0,Critical,Automated decision safeguards,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-194,regulatory,P0,Medium,DPIA and privacy by design,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-195,regulatory,P0,Medium,Provider contracts and transfers,Not Tested,,,needs DPO/legal review; code tests can't validate it
+SC-196,cross-cutting,P1,Medium,New domain onboarding end-to-end,Not Tested,,,no code-level test linked yet
+SC-197,cross-cutting,P1,Medium,Unauthorized cross-domain follow-up,Not Tested,,,no code-level test linked yet
+SC-198,cross-cutting,P1,Medium,Schema and metric release rollback,Not Tested,,,no code-level test linked yet
+SC-199,cross-cutting,P1,Medium,Provider change regression,Not Tested,,,no code-level test linked yet
+SC-200,cross-cutting,P1,Medium,End-to-end audit and contestability,Not Tested,,,no code-level test linked yet

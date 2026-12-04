@@ -2,6 +2,21 @@
   "name": "superstore",
   "label": "Superstore Retail",
   "description": "Fictional US retail orders 2018-2021: sales, profit, margin, discounts and returns by region, segment, category and product.",
+  "governance": {
+    "status": "demo",
+    "version": "1.0.0",
+    "owner": null,
+    "grain": "One order line: one product on one order (orders.row_id).",
+    "calendar": {
+      "system": "gregorian",
+      "week": "iso",
+      "fiscal_year_start_month": 1
+    },
+    "currency": "USD",
+    "freshness": "When the synthetic snapshot was built: snapshot.built_at.",
+    "note": "Definitions for the synthetic demo only. No business owner has approved them.",
+    "reviewed_definitions": "446ff53de52d"
+  },
   "base_table": "orders",
   "base_alias": "o",
   "joins": {
@@ -9,7 +24,8 @@
       "table": "returns",
       "alias": "r",
       "on": "o.order_id = r.order_id",
-      "type": "left"
+      "type": "left",
+      "cardinality": "many_to_one"
     }
   },
   "time_dimension": {
@@ -32,6 +48,11 @@
       "sql": "SUM(o.sales)",
       "format": "currency",
       "additive": true,
+      "contract": {
+        "aggregation": "sum",
+        "unit": "USD",
+        "nulls": "ignored"
+      },
       "description": "Order line sales after discount.",
       "synonyms": [
         "sales",
@@ -55,6 +76,11 @@
       "sql": "SUM(o.profit)",
       "format": "currency",
       "additive": true,
+      "contract": {
+        "aggregation": "sum",
+        "unit": "USD",
+        "nulls": "ignored"
+      },
       "description": "Profit on each order line (can be negative when discounts are deep).",
       "synonyms": [
         "profit",
@@ -77,6 +103,12 @@
       "sql": "SUM(o.profit) * 1.0 / NULLIF(SUM(o.sales), 0)",
       "format": "percent",
       "additive": false,
+      "contract": {
+        "aggregation": "ratio",
+        "unit": "ratio",
+        "denominator": "sales",
+        "nulls": "ignored"
+      },
       "ratio": {
         "numerator": "profit",
         "denominator": "sales"
@@ -104,6 +136,11 @@
       "sql": "SUM(o.quantity)",
       "format": "number",
       "additive": true,
+      "contract": {
+        "aggregation": "sum",
+        "unit": "units",
+        "nulls": "ignored"
+      },
       "description": "Items sold.",
       "synonyms": [
         "units",
@@ -119,6 +156,12 @@
       "sql": "COUNT(DISTINCT o.order_id)",
       "format": "number",
       "additive": false,
+      "contract": {
+        "aggregation": "distinct_count",
+        "unit": "count",
+        "counts_once": "order (order_id)",
+        "nulls": "ignored"
+      },
       "description": "Distinct orders (an order can have several lines).",
       "synonyms": [
         "orders",
@@ -135,6 +178,12 @@
       "sql": "COUNT(DISTINCT o.customer_id)",
       "format": "number",
       "additive": false,
+      "contract": {
+        "aggregation": "distinct_count",
+        "unit": "count",
+        "counts_once": "customer (customer_id)",
+        "nulls": "ignored"
+      },
       "description": "Distinct customers who ordered.",
       "synonyms": [
         "number of customers",
@@ -149,6 +198,12 @@
       "sql": "SUM(o.sales) * 1.0 / NULLIF(COUNT(DISTINCT o.order_id), 0)",
       "format": "currency",
       "additive": false,
+      "contract": {
+        "aggregation": "ratio",
+        "unit": "USD per order",
+        "denominator": "orders",
+        "nulls": "ignored"
+      },
       "description": "Sales per order.",
       "synonyms": [
         "average order value",
@@ -164,6 +219,12 @@
       "sql": "AVG(o.discount)",
       "format": "percent",
       "additive": false,
+      "contract": {
+        "aggregation": "average",
+        "unit": "ratio",
+        "nulls": "ignored",
+        "note": "Unweighted mean of line discounts."
+      },
       "description": "Average discount rate per order line.",
       "synonyms": [
         "average discount",
@@ -179,6 +240,12 @@
       "sql": "COUNT(DISTINCT CASE WHEN r.order_id IS NOT NULL THEN o.order_id END)",
       "format": "number",
       "additive": false,
+      "contract": {
+        "aggregation": "distinct_count",
+        "unit": "count",
+        "counts_once": "order (order_id) with a return",
+        "nulls": "ignored"
+      },
       "joins": [
         "returns"
       ],
@@ -196,6 +263,12 @@
       "sql": "COUNT(DISTINCT CASE WHEN r.order_id IS NOT NULL THEN o.order_id END) * 1.0 / NULLIF(COUNT(DISTINCT o.order_id), 0)",
       "format": "percent",
       "additive": false,
+      "contract": {
+        "aggregation": "ratio",
+        "unit": "ratio",
+        "denominator": "orders",
+        "nulls": "ignored"
+      },
       "joins": [
         "returns"
       ],
@@ -224,6 +297,11 @@
       "sql": "SUM(CASE WHEN r.order_id IS NOT NULL THEN o.sales ELSE 0 END)",
       "format": "currency",
       "additive": true,
+      "contract": {
+        "aggregation": "sum",
+        "unit": "USD",
+        "nulls": "ignored"
+      },
       "joins": [
         "returns"
       ],

@@ -49,7 +49,7 @@ behaviour checks using Node's built-in VM and assertions. It does not claim ever
 - Keep the current demo local and synthetic.
 - Review imported metric definitions; draft inference is not business approval.
 - Before a shared pilot, add authenticated TLS access, control uploads, configure Host/Origin and network egress,
-  and agree log retention. `BI_ALLOW_NETWORK=1` is an explicit deployment opt-in, not authentication.
+  and agree log retention. Network serving is disabled (`BI_ALLOW_NETWORK` is refused) until an identity boundary exists.
 - Measure realistic concurrent workloads before increasing limits or introducing queues/pre-aggregation.
 
 ## Synthetic-profile architecture update

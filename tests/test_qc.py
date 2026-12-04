@@ -281,6 +281,7 @@ class AdditionalBoundaryChecks(unittest.TestCase):
     def test_default_logs_hide_questions_filters_and_have_private_permissions(self):
         with tempfile.TemporaryDirectory() as folder:
             e=object.__new__(Engine);e.log_path=Path(folder)/"questions.jsonl";e.id="test"
+            e.audit={"status":"ok","failed_writes":0,"last_failure":None,"reason":None}
             with patch.dict(os.environ,{"BI_LOG_QUESTIONS":"0"}):
                 e._log({"question":"sensitive question","query":{"filters":["secret"]},"ok":True})
             text=e.log_path.read_text()

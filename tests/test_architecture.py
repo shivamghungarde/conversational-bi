@@ -27,9 +27,15 @@ class ProfileChecks(unittest.TestCase):
         self.assertEqual(replace(settings, source="mock.csv", source_classification="synthetic").source, "mock.csv")
 
     def test_network_and_configuration_are_explicit(self):
-        with self.assertRaises(ValueError):
-            Settings(host="0.0.0.0")
-        self.assertTrue(Settings(host="0.0.0.0", allow_network=True).allow_network)
+        # Local only until an identity boundary exists: no host, opt-in flag or proxy hostname reaches a network.
+        for kwargs in [{"host": "0.0.0.0"}, {"host": "0.0.0.0", "allow_network": True}, {"allow_network": True},
+                       {"host": "10.0.0.5"}, {"allowed_hosts": ("localhost", "bi.example.com")}]:
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self.assertRaises(ValueError):
+                Settings(**kwargs)
+        for env in [{"BI_ALLOW_NETWORK": "1"}, {"BI_HOST": "0.0.0.0"}, {"BI_ALLOWED_HOSTS": "bi.example.com"}]:
+            with self.subTest(**env), patch.dict(os.environ, env), self.assertRaises(ValueError):
+                Settings.from_env()
+        self.assertEqual(Settings(host="::1").host, "::1")
         for kwargs in [{"port": 0}, {"live_interval": 0}, {"max_requests": 0}, {"live_interval": float("nan")}, {"request_timeout": float("inf")}]:
             with self.assertRaises(ValueError):
                 Settings(**kwargs)

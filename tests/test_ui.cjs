@@ -17,7 +17,7 @@ const document = {
 let code = fs.readFileSync(require('node:path').join(__dirname, '../web/app.js'), 'utf8');
 code = code.slice(0, code.lastIndexOf('\nboot().catch'));
 code += `
-globalThis.apiUnderTest = { state, drill, csvCell, yRange, barChart, lineChart, fmt, memberColor, healthNote };
+globalThis.apiUnderTest = { state, drill, csvCell, exportCsv, yRange, barChart, lineChart, fmt, memberColor, healthNote };
 globalThis.captureFollowUps = () => { followUp = (label, query, dataset) => { globalThis.lastFollowUp = {query, dataset}; }; };
 `;
 const ctx = { document, console, setInterval(){}, setTimeout(){}, clearInterval(){}, clearTimeout(){}, window:{} };
@@ -47,4 +47,21 @@ assert.equal(t.healthNote({health:{ok:true,errors:0,warnings:0,findings:[]}}),nu
 const broken=t.healthNote({health:{ok:false,errors:1,warnings:1,findings:[{level:'error',message:"Dimension 'industry' no longer runs"},{level:'warning',message:'x'}]}});
 assert.equal(broken.level,'error');assert.match(broken.text,/1 definition no longer matches/);assert.deepEqual([...broken.items],["Dimension 'industry' no longer runs"]);cases++;
 assert.equal(t.healthNote({health:{ok:true,errors:0,warnings:1,findings:[{level:'warning',message:'new column'}]}}).level,'warning');cases++;
+const unknown=t.healthNote({health:{ok:false,status:'unknown',errors:1,warnings:0,findings:[{level:'error',message:"The model health check couldn't run"}]}});
+assert.equal(unknown.level,'error');assert.match(unknown.text,/couldn't run/);cases++;
+// Exports carry the answer's trust details, ahead of the rows.
+const cols=[{name:'ship_mode',label:'Ship mode'},{name:'avg_days',label:'Avg days'}];
+const rows=[{ship_mode:'First',avg_days:2}];
+const draft=t.exportCsv(cols,rows,{verified:false,label:'Unverified: written by the on-prem model',engine:'local-llm-sql',model:'fake-7b',
+  truncated:true,question:'Average shipping delay?',dataset:{id:'superstore',label:'Superstore Retail',source:'SQL'},
+  freshness:{checked_at:'2026-12-04T10:00:00+00:00',latest_update:'2026-12-04T09:00:00'},notes:['Showing the first 200 rows.']});
+const meta=(csv,key)=>(csv.split('\n').find(l=>l.startsWith(`"${key}",`))||'').split('","')[1];
+assert.match(meta(draft,'Status'),/^Unverified/);cases++;
+assert.match(meta(draft,'Interpreted by'),/drafted SQL/);assert.equal(meta(draft,'Language model'),'fake-7b"');cases++;
+assert.match(meta(draft,'Complete'),/^No/);assert.match(meta(draft,'Answered at'),/2026-12-04T10:00/);assert.match(meta(draft,'Source'),/Superstore Retail \(SQL\)/);cases++;
+const lines=draft.split('\n');const blank=lines.indexOf('');assert(blank>0);assert.equal(lines[blank+1],'"Ship mode","Avg days"');assert.equal(lines[blank+2],'"First","2"');cases++;
+const governed=t.exportCsv(cols,rows,{engine:'rules',truncated:false,partial:{left_out:['Industry']},definitions:{version:'1.0.0+abc',status:'demo',review_pending:true}});
+assert.match(meta(governed,'Definitions'),/1\.0\.0\+abc \(demo, changed since review\)/);cases++;
+assert.match(meta(governed,'Status'),/^Governed/);assert.match(meta(governed,'Complete'),/^Yes/);assert.match(meta(governed,'Left out'),/Industry/);cases++;
+assert.match(meta(t.exportCsv(cols,rows,undefined),'Status'),/^Unknown/);cases++;  // never success-shaped by default
 console.log('Frontend QC: '+cases+' behaviour checks passed.');
