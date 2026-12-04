@@ -1,12 +1,13 @@
 """Source registry and bootstrap; independent of the HTTP framework."""
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import threading
 from pathlib import Path
 
-from . import autosemantic, data, router, superstore
+from . import autosemantic, crosssource, data, router, superstore
 from .config import ROOT, Settings
 from .engine import Engine
 from .semantic import QueryError, SemanticModel, SemanticQuery
@@ -22,6 +23,7 @@ class Registry:
         self.engines: dict = {}
         self.lock = threading.RLock()
         self.log_path = self.data_dir / "query_log.jsonl"
+        self.links = crosssource.load_links()  # declared joins between two sources' models
 
     def add(self, engine: Engine) -> Engine:
         with self.lock:
@@ -46,8 +48,9 @@ class Registry:
         return [dict(router.info(e), freshness=e.freshness(), measures=len(e.model.metrics), health=e.health_summary())
                 for e in engines]
 
-    def ask(self, body: dict) -> dict:
-        """Answer from the chosen source, or route the question when the user picked "Auto"."""
+    def ask(self, body: dict, today: dt.date | None = None) -> dict:
+        """Answer from the chosen source, or route the question when the user picked "Auto". In Auto, a question
+        that needs two linked sources is answered from both."""
         question = str(body.get("question") or "").strip()[:500]
         if body.get("context") is not None:
             SemanticQuery.from_dict(body["context"])
@@ -58,15 +61,18 @@ class Registry:
         if chosen != "auto" and chosen not in self.engines:
             raise KeyError("Unknown data source.")
         if chosen == "auto":
+            plan = router.linked(self.links, list(self.engines.values()), question)
+            if plan:
+                return crosssource.answer(plan, question, today or dt.date.today())
             engine, clarify = router.route(list(self.engines.values()), question, body.get("context"),
-                                           body.get("context_dataset"))
+                                           body.get("context_dataset"), today=today)
             if clarify:
                 return clarify
             routed = True
         else:
             engine, routed = self.engines[chosen], False
         ctx = body.get("context") if body.get("context_dataset") == engine.id else None
-        res = engine.ask(question, ctx, clar or None)
+        res = engine.ask(question, ctx, clar or None, today=today)
         res["dataset"] = dict(router.info(engine), routed=routed)
         res["steps"] = [source_step(engine, routed)] + res.get("steps", [])
         return res
@@ -81,7 +87,8 @@ class Registry:
             else:
                 con = source.con
                 (count,) = con.execute(f'SELECT COUNT(*) FROM "{source.table}"').fetchone()
-                spec = autosemantic.infer(source.table, source.columns, path.stem.replace("_", " ").title(), count)
+                spec = autosemantic.infer(source.table, source.columns, path.stem.replace("_", " ").title(), count,
+                                         source.span)
                 model_path.write_text(json.dumps(spec, indent=2))
                 model = SemanticModel(spec, source.dialect)
             digest = hashlib.sha256(str((identity or path).resolve()).encode()).hexdigest()[:16]

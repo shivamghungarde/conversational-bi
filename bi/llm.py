@@ -23,12 +23,20 @@ import datetime as dt
 import ipaddress
 import json
 import os
+import re
 import socket
 import urllib.request
 import http.client
 from urllib.parse import urlparse
 
-from .parser import parse_time
+from .parser import ALL_TIME, MONTHS, parse_time
+
+# Words that put a question in time. Without one, a period in the model's reading was invented.
+TIME_WORDS = re.compile(r"\b(?:" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r"|(?:19|20)\d{2}|q[1-4]|"
+                        r"day|days|today|yesterday|tomorrow|tonight|week|weeks|weekend|month|months|quarter|quarters|"
+                        r"year|years|ytd|mtd|qtd|since|until|till|before|after|between|ago|during|recent|recently|"
+                        r"lately|christmas|xmas|easter|diwali|holidays?|season|summer|winter|spring|autumn|fall|"
+                        r"\d{1,2}[/-]\d{1,2})\b")
 from .semantic import GRAINS, SemanticModel, SemanticQuery
 
 # Local models can take a few seconds per reading; set BI_LOCAL_LLM_TIMEOUT for slower hardware.
@@ -151,9 +159,53 @@ def _system(model: SemanticModel, dimension_values: dict) -> str:
     return "\n".join(lines)
 
 
+# Words that say how to measure, or what is being counted, rather than what: they don't name a measure.
+_GENERIC = set("""score scores rate rates ratio level levels value values number numbers count counts total totals
+average avg mean median share percent percentage amount amounts sum many much people person persons staff each
+per with from over during last this month months year years week weeks quarter quarters day days time period
+overall current recent highest lowest most least top bottom best worst below above under than less more their
+our were was have has had which what when where also only just about the and for how avg all any who top got
+did does are its""".split())
+
+
+def _words(text: str) -> list:
+    return [w for w in re.split(r"[^a-z]+", text.lower()) if len(w) >= 3]
+
+
+def _same(a: str, b: str) -> bool:
+    """Same word up to its ending, or one contains the other's stem: 'shipping'/'ship', 'underutilized'/'utilization'."""
+    stem_a, stem_b = a[:5], b[:5]
+    return stem_a == stem_b or (len(stem_b) >= 4 and stem_b in a) or (len(stem_a) >= 4 and stem_a in b)
+
+
+def _tables(schema_text: str) -> str:
+    return " ".join(re.findall(r"^- (\w+):", schema_text, re.M))
+
+
+def unknown_measure(measure: str, model: SemanticModel, schema_text: str) -> str:
+    """The words of `measure` that nothing in the data measures ('' when it is covered or names no measure).
+
+    Deterministic and deliberately coarse: it only stops a measure with no matching column or governed definition at
+    all (satisfaction, NPS), the substitution a small model makes most. It doesn't prove a query measures it."""
+    # What is counted: "employee satisfaction" is about employees but measures satisfaction. Only counted things and
+    # tables, not every breakdown: "shipping delay" is measured from the ship date even though ship mode is a breakdown.
+    things = set(_words(_tables(schema_text)))
+    for name in {m["counts"] for m in model.metrics.values() if m.get("counts")} & set(model.dimensions):
+        d = model.dimensions[name]
+        things.update(_words(" ".join([d["name"], d.get("label", ""), *d.get("synonyms", [])])))
+    vocab = set(_words(schema_text))
+    for m in model.metrics.values():
+        vocab.update(_words(" ".join([m["name"], m.get("label", ""), m.get("description", ""), *m.get("synonyms", [])])))
+    asked = [w for w in _words(measure) if w not in _GENERIC and not any(_same(w, t) for t in things)]
+    if not asked or any(_same(w, v) for w in asked for v in vocab - things):
+        return ""
+    return " ".join(asked)
+
+
 class LocalInterpreter:
     def __init__(self, model: SemanticModel, dimension_values: dict):
         self.model = model
+        self.coverage = None  # (first, last) date in the data; the engine sets it
         self.url = os.environ.get("BI_LOCAL_LLM_URL", "").rstrip("/")
         self.model_name = os.environ.get("BI_LOCAL_LLM_MODEL", "")
         # Guarded SQL fallback for questions the governed definitions can't express. Only ever used when a local
@@ -175,7 +227,7 @@ class LocalInterpreter:
         """Return (SemanticQuery | None, message). None means 'not answerable'."""
         today = today or dt.date.today()
         user = f"Today: {today.isoformat()}\n"
-        period, _ = parse_time(question.lower(), today)
+        period, _ = parse_time(question.lower(), today, self.coverage)
         if period is not None:  # dates are the rules' strength: work them out here rather than ask the model
             user += f"Period: {period.label} = {period.start} to {period.end}\n"
         if context is not None:
@@ -188,6 +240,12 @@ class LocalInterpreter:
         query = SemanticQuery.from_dict(data)
         if period is not None:
             query.time_range = period
+        elif ALL_TIME.search(question.lower()):  # "all time": no period, not one the model makes up
+            query.time_range = None
+        elif query.time_range is not None and not TIME_WORDS.search(question.lower()):
+            # A period the question never mentions ("Today", "This period") is made up: keep the conversation's
+            # period, or none.
+            query.time_range = context.time_range if context is not None else None
         return query, ""
 
     # ---- guarded SQL fallback ------------------------------------------------
@@ -215,13 +273,17 @@ class LocalInterpreter:
             "matching people or groups with their measure rather than only a count, so the answer can be checked.",
             "Measure names and labels are not columns: write the definition's expression itself, in SELECT and again",
             "in HAVING (for example HAVING SUM(t.a) * 1.0 / NULLIF(SUM(t.b), 0) < 0.7).",
+            "'measure' is the quantity the question asks about, in the question's own words ('' if it only lists or",
+            "counts things). If no column or definition below measures it (for example satisfaction, when there is",
+            "no satisfaction data), set answerable=false. Never answer with a different measure in its place.",
             schema_text,
         ])
-        schema = {"type": "object", "properties": {"answerable": {"type": "boolean"}, "sql": {"type": "string"},
-                                                   "note": {"type": "string"}},
-                  "required": ["answerable", "sql", "note"]}
+        schema = {"type": "object", "properties": {"measure": {"type": "string", "maxLength": 80},
+                                                   "answerable": {"type": "boolean"}, "sql": {"type": "string"},
+                                                   "note": {"type": "string", "maxLength": 300}},
+                  "required": ["measure", "answerable", "sql", "note"]}
         user = f"Today: {today.isoformat()}\n"
-        period, _ = parse_time(question.lower(), today)
+        period, _ = parse_time(question.lower(), today, self.coverage)
         if period is not None:
             user += f"Period: {period.label} = {period.start} (inclusive) to {period.end} (exclusive)\n"
         user += f"Question: {question}"
@@ -231,6 +293,10 @@ class LocalInterpreter:
         data = self._chat(system, user, "sql_draft", schema)
         if not data.get("answerable", True) or not str(data.get("sql") or "").strip():
             return None, str(data.get("note") or "")
+        missing = unknown_measure(str(data.get("measure") or ""), self.model, schema_text)
+        if missing:  # a small model will otherwise answer "satisfaction" with utilization
+            return None, (f"This data has nothing that measures {missing}, so there is no query to write "
+                          "(the model would have answered with a different measure).")
         return str(data["sql"]), str(data.get("note") or "")[:300]
 
     def _chat(self, system: str, user: str, name: str, schema: dict) -> dict:

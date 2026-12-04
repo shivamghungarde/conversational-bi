@@ -593,3 +593,221 @@ Neither the query nor the model was at fault.
 - Full suite: `Ran 250 tests`, `OK`; UI checks 26, ruff passes.
 
 **Not done:** an adjustments log for corrections to closed months, and a data version recorded with each answer and export. A real system would also need an agreed close date (a few working days after month end) rather than the first day of the next month.
+
+### Follow-up: a conversation test (4 December 2026)
+
+I ran an 11-question conversation in the app with `llama3.1:8b`, each question building on the last. 4 answers were wrong or misleading:
+
+1. **Follow-ups the rules had read correctly were sent to the model, which lost the context.** "Only for directors" came back by grade with no filter, and "What about last quarter?" lost its top 5. The cause: a short follow-up scores low because inherited context doesn't count, and the routing rule added earlier today sent every low score to the model.
+   - Fix: a follow-up the rules read in full (no unread words, nothing to ask) stays with them.
+   - The same applies to the no-model refusal, so "Compare with the previous month" works without a model too.
+2. **People within a group weren't understood**, by the rules or the model. Examples: "Which of them had the lowest utilization?" after filtering to directors, and "Show the 5 directors with the lowest utilization".
+   - Fix: the rules rank the counted entity (consultants, or customers in Superstore) inside the filtered group. "N directors" uses that limit, and "which of them" refers to the groups on screen or, if there are none, the people in the filtered group.
+   - "Who …" means the people, when a model has only one kind.
+3. **A measure the data doesn't have was answered with another one.** "Employee satisfaction" came back as per-person utilization.
+   - Fix: the draft names the measure the question asks for, and the prompt says to decline rather than substitute.
+   - `bi/llm.unknown_measure` then refuses the draft when no column or governed definition matches that measure's words (counted things such as "employee" are set aside).
+   - The check is coarse on purpose. It stops satisfaction, attrition, NPS and CSAT, and still allows "shipping delay" and "underutilized".
+
+**Rerun in the app:**
+- All 9 governed questions were read by the rules, at 13–28 ms each.
+- "Which of them" listed the 11 directors, lowest first, and the top 5 was kept.
+- The underutilized draft still returned 27.
+- The satisfaction question was declined.
+
+**Still open:** a question that isn't a follow-up and names no period uses all data. In the run, "Show the 5 directors with the lowest utilization" asked after a "last month" conversation answered over all data. The answer says so ("across all available data") and carries the open-month note.
+
+**Tests:**
+- `tests/test_follow_ups.py`: 5 conversation tests with the rules alone.
+- `tests/test_fallback.py`: follow-ups make no model call, and an absent measure is refused while a derived one is allowed.
+- Full suite: `Ran 257 tests`, `OK`; UI checks 26, ruff passes.
+
+**Resolved later the same day: the conversation's period carries over.** A question that names no period now keeps
+the period being discussed, with a note: "Same period as your previous question: Last month. Say 'all time' to use
+all the data."
+
+- **Not carried:** without a conversation, or when the question names its own period. A trend also picks its own span.
+- **"Why":** a "why" question uses the period being discussed instead of asking.
+- **"All time":** a new phrase that widens a question (or a follow-up) to all data. It also stops the model from
+  inventing a date range. In the run, the model had made up an "All time" range and dropped the top 5.
+- **Follow-up cue words** ("same", "but", "instead", "also", "then", "again", "too") are read as filler, so "Same,
+  but all time" stays with the rules.
+- **Checked in the app:** "Show the 5 directors with the lowest utilization" after a "last month" question listed
+  last month's 5 directors (Rohan Nguyen at 40.3% first). "Same, but all time" kept the 5. The "why" that followed
+  asked which periods to compare.
+- **Tests:** 7 more. Full suite: `Ran 264 tests`, `OK`.
+
+### Follow-up: database changes (4 December 2026)
+
+I changed copies of the demo database nine ways underneath a running engine and asked the same four questions before
+and after each change.
+
+**Handled before this change:**
+- **New rows** and **renamed values:** shown on the next answer.
+- **Renamed column:** followed, with a note.
+- **Dropped column or table:** that breakdown is left out and said so, and the source is marked unhealthy.
+- **New column:** reported once.
+
+**Two gaps, now fixed:**
+
+1. **Changes that give wrong numbers without an error weren't noticed for up to 5 minutes.**
+   - With `timesheets.revenue` stored as text, every revenue answer read $0.00. With one client repeated in `clients`, Banking revenue doubled. Health still read *healthy* in both cases.
+   - The health check catches both, but for SQLite it only ran on the 300-second interval or after a failed query, because `Source.version()` always returned 0.
+   - `SQLiteSource.version()` now changes with every committed write (the stat of the database file and its write-ahead log). So the check runs before the next answer after any write.
+   - The check takes about 15 ms in the test database; in the live demo, an answer right after a feed write took about 100 ms instead of 10 ms.
+   - The version is taken before the check, so a write during the check isn't missed.
+   - PostgreSQL still relies on the interval.
+2. **An emptied base table was healthy and gave blank answers.** The check now reports it as an error ("The base table timesheets is empty …"), so the source is unhealthy and `/api/ready` returns 503. An empty result from a source with no data says "this is not a real zero".
+
+**Rerun:** all nine changes were caught before the next answer. Revenue stored as text is refused, and the industry breakdown is left out rather than doubled.
+
+**Tests:** `tests/test_health.py` has 4 new tests and 1 updated. All of them fail without the fixes. Full suite: `Ran 268 tests`, `OK`.
+
+**Still open:**
+- PostgreSQL has no cheap write signal. Something like `pg_stat_database` or a change-log table would be needed.
+- A renamed value ("Cloud" → "Cloud & Infra") is not flagged, so a saved filter on the old value now matches nothing.
+
+### Follow-up: a leave tracker as a source (4 December 2026)
+
+I uploaded a synthetic Excel leave tracker (216 bookings, 114 people, December 2026 to March 2027, with each person's
+current project) and asked 12 questions, including follow-ups.
+
+**Before this change, the answers went wrong in these ways:**
+- Most questions went to the local model, because the draft model only knew the column headers. "leave days",
+  "people", "projects" and "booked" were all unknown. The model then invented periods ("Today") or dropped filters.
+- "January" meant January 2026, which is before the data starts.
+- "annual" in "annual leave" was read as a yearly breakdown.
+- "who" listed employee IDs.
+- Only the start date was used, so a booking from 28 December to 8 January counted wholly in December. A question like "who is off on 24 December" couldn't be answered.
+- Users saw validation messages such as "Pick at least one metric."
+- Auto-routing sent leave questions to the Delivery source.
+
+**Changes:**
+1. **Bookings by day.**
+   - A start/end date pair with the same stem is mirrored as one row per working day of each booking. A booking with only weekend days keeps one row.
+   - The draft model reads that table. *Leave days* counts each person once per day, so overlapping bookings for the same person aren't counted twice: 968 days, against 1,012 booked days.
+   - *Leave bookings* counts rows.
+   - Numbers per booking are spread over the booking's days, so they still add up.
+2. **Draft vocabulary.**
+   - The subject comes from the file name ("leave"), which gives "leave days", "on leave" and "off".
+   - Person ID counts get "people" and "headcount".
+   - The last word of a label becomes a synonym ("projects"), but never for a Yes/No column.
+   - "Who" groups by the name column, not the ID.
+3. **Dates.**
+   - A month or quarter named without a year falls in the data's own range.
+   - New phrases: single days ("24 December"), "next week / month / quarter / N weeks", and a month on its own ("what about January?").
+   - A trend with no period covers all the data when the data runs past today.
+4. **Parser.**
+   - A value name beats a grain word or a measure word ("annual leave").
+   - A value shared by two columns is settled by the column named next to it ("no backfill arranged").
+   - Filler words such as "booked" are ignored.
+5. **Local model guard.**
+   - A period the question never mentions is dropped.
+   - A value the question names exactly is kept, with a note.
+   - A reading that fails validation gets a plain refusal.
+   - The SQL draft prompt for file sources no longer crashes: it read `source.columns` as a method.
+
+**Rerun:**
+- Of the 12 questions, 10 are now answered by the rules alone, with correct figures.
+- Auto-routing picks the tracker for every leave question.
+- Before the change, 9 went to the local model and 4 were wrong.
+
+**Tests:** `tests/test_spans.py` has 21 tests. Full suite: `Ran 289 tests`, `OK`.
+
+**Still open:**
+- **Cross-source questions** need both the tracker and the timesheets: "people on leave in December who were underutilized last month", or "share of a project team's capacity lost to leave". Answering them needs a join between sources on a shared key, which is a separate design.
+- **Public holidays** aren't known, so 1 January counts as a working day.
+- **Rejected bookings** still count as leave. To exclude them, add a filter in the sidecar, or ask "approved leave".
+
+
+### Design: questions that need two sources (4 December 2026)
+
+Two questions from the leave-tracker work need two sources at once:
+
+- "Which people on leave in December were underutilized last month?" needs leave days from the tracker (a file) and
+  utilization from the Delivery timesheets (SQLite).
+- "What share of the Granite Cloud Migration team's capacity is lost to leave in January?" needs the team from Delivery
+  and leave days from the tracker.
+
+Before this change, the router sent each of them to one source. That source's rules couldn't read the other half, so
+the question went to the local model, which refused or answered wrongly.
+
+**1. A shared key is declared, not guessed.**
+- Links live in `semantic/links.json`, beside the semantic models. A link names two *sides* and how each side
+  identifies a person:
+  - **Delivery:** the model `professional_services`. It has no ID breakdown, so the link adds one,
+    `consultant_id = t.employee_id`, for joins only. The parser never sees it, so a "5" in a question can't be read
+    as consultant 5. The Delivery model's reviewed definitions don't change.
+  - **Leave tracker:** any connected model with an `employee_id` breakdown and a `days` measure. An uploaded file's
+    model is drafted, and its name comes from the file name, so the side is matched on structure.
+- The two sides write the key differently: `E0012` in the tracker and `12` in Delivery. The link says how to compare
+  them: `"normalize": "digits"` reads both as the number 12. Nothing else is inferred.
+- Each side also names a person-name breakdown. When the key matches and the names don't, the answer says so.
+- The link holds the demo definitions that the join answers need:
+  - *Underutilized* means utilization below 70%.
+  - *Capacity* means team members × working days (Monday to Friday) in the period.
+  - *Team* means the consultants with timesheets on the project.
+- A link has its own version and fingerprint, like a model, and a governance status. It is `demo` here.
+
+**2. The join runs in the app, after one governed query per source.**
+- Each side runs its own compiled, read-only query in its own snapshot, grouped by key and name. The query goes
+  through the same validation and health checks as a single-source answer.
+- The app joins the two results on the normalized key.
+- This works for any pair of SQLite, file cache and PostgreSQL sources, because neither database needs to reach the
+  other.
+- **Alternatives considered:**
+  - `ATTACH` the file cache to the Delivery SQLite connection. This only works when both sides are SQLite, and it
+    would mean one hand-written SQL statement across two models' tables. The model compiler only knows one model.
+  - Copy one side into the other's database. This writes to a source, and sources are read-only.
+- **Bounds:** each side returns at most 1,000 people. If either side has more, the answer is refused rather than
+  joined on a partial list. This is enough for the demo's 132 consultants. Filtering the second query by the first
+  side's keys would remove the bound, but it needs the key converted back into the other side's form. That is a later
+  step.
+
+**3. The router detects a two-source question before it scores sources** (`router.linked`).
+- For each link whose two sides are both connected, each side has *anchor* words:
+  - the synonyms of the measures the link uses (leave days on one side, utilization and capacity on the other);
+  - the words of the link's conditions ("underutilized", "on leave").
+  - A word both sides know, such as "people", is not an anchor.
+- A question with anchors from both sides is a two-source question. It is split where the second side's first anchor
+  starts. Each side's own rules parser reads its own part for the period and filters. So "in December" belongs to the
+  leave part, "last month" to the Delivery part, and "Granite Cloud Migration" to Delivery's project filter.
+- **Two question shapes are supported:**
+  - **people:** "which / who … X … Y". The answer lists the people on both sides who meet each side's condition.
+  - **share:** "share / percentage / proportion … capacity … leave". The answer is the team's leave days divided by
+    its capacity.
+- Any other question with anchors from both sides gets a plain refusal. The refusal says which shapes work. The
+  question is not passed to the local model, which can't join sources.
+- Questions with anchors from one side only are routed exactly as before.
+- Detection runs only in *Auto*. When the user has picked one source, the question stays with that source.
+
+**4. Answers stay labelled and governed.**
+- The answer type is `linked`. It names both sources, the link, its version and the key.
+- Status is the weaker of the two models and the link. The tracker is a draft, so the answer is labelled as one.
+- Every definition the answer used is in its notes: the threshold, the capacity rule, and the reference month for the
+  team.
+- The notes also list the people left out because the key matched on one side only, and names that differ between
+  the sources.
+- The open-month note applies to the Delivery part, as it does in a single-source answer.
+- "Show steps" lists both compiled statements, with no model-written SQL.
+- The question log records the answer under the link's ID.
+- A broken definition on either side refuses the answer, the same way a single source does.
+- Follow-ups and drill-down are not offered on a joined answer yet, because there is no single query to build on.
+
+**Smallest version built:** the one link above, the two shapes and the rules parser only. **Not built:** links
+between other models, a joined trend over time, follow-ups on a joined answer, or the local model reading a
+two-source question.
+
+**Rerun** against the synthetic tracker (216 bookings) and the demo database, with today set to 4 December 2026:
+- **People question:** 13 of the 68 people on leave in December had utilization below 70% in November. Each name is
+  listed with both figures.
+- **Share question:** leave takes 6.9% of the Granite Cloud Migration team's capacity in January 2027. That is 26 of
+  378 person-days: 18 people with November timesheets × 21 working days. The answer notes that the team comes from
+  November, and that 47 other people with January leave are not on the team.
+- Both are answered by the rules alone. "Utilization and leave by month" is refused, with the two supported shapes
+  as examples.
+
+**Tests:** `tests/test_cross_source.py` has 17 tests. Expected figures are computed straight from the demo database.
+The tests cover the two example questions, people left out on either side, names that differ, the status and
+labels, the question log, a broken definition, the refusal (the local model is never asked), routing for one-source
+and two-source questions, and link validation. Full suite: `Ran 306 tests`, `OK`. `ruff check .` is clean.

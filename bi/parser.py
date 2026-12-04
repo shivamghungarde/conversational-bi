@@ -32,6 +32,10 @@ DOWN_WORDS = re.compile(r"\b(drop|dropped|fall|fell|decline|declined|decrease|de
                         r"worse|slump|slumped|shrink|shrank|lost|reduce|reduced)\b")
 UP_WORDS = re.compile(r"\b(rise|rose|increase|increased|grow|grew|up|jump|jumped|higher|better|improve|"
                       r"improved|gain|gained|spike|spiked)\b")
+RANK_LOW = r"\b(?:lowest|least|worst|bottom|smallest|weakest|fewest)\b"
+RANK_HIGH = r"\b(?:highest|most|best|top|largest|biggest|strongest)\b"
+ALL_TIME = re.compile(r"\b(?:all[ -]time|ever|across all (?:available )?data|over all (?:available )?data|"
+                      r"since (?:the start|records began))\b")
 VAGUE_TIME = re.compile(r"\b(recently|recent|lately|of late|these days|nowadays)\b")
 
 
@@ -44,6 +48,7 @@ class Interpretation:
     matched: dict = field(default_factory=dict)
     ambiguities: list = field(default_factory=list)  # each: {"kind", "term"?, "options"}
     claimed_direction: str | None = None              # "up"/"down" if the question asserts one
+    unread: list = field(default_factory=list)       # words the rules couldn't place
 
 
 def normalize(text: str) -> str:
@@ -71,12 +76,23 @@ def _num(token: str) -> int | None:
     return NUMBER_WORDS.get(token)
 
 
-def parse_time(text: str, today: dt.date) -> tuple:
-    """Find a time phrase. Returns (TimeRange | None, matched_span_text | None)."""
+def parse_time(text: str, today: dt.date, coverage: tuple | None = None) -> tuple:
+    """Find a time phrase. Returns (TimeRange | None, matched_span_text | None).
+
+    `coverage` is the (first, last) date in the data. A month or quarter named without a year is the latest one that
+    has started, unless only another year's is in the data: a leave plan for next spring reads "January" as next
+    January."""
     tomorrow = today + dt.timedelta(days=1)
     t = text
     num = r"(\d+|" + "|".join(NUMBER_WORDS) + r")"
+    month = "(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + ")"
+    year_of = lambda start_of, length: _year_in_data(start_of, length, today, coverage)
     patterns = [
+        # One day: "24 December", "on 5 jan 2027", "December 24th"
+        (rf"\b(?:on\s+)?(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{month}(?:\s+((?:19|20)\d{{2}}))?\b",
+         lambda m: _day_range(int(m.group(1)), MONTHS[m.group(2)], m.group(3), year_of)),
+        (rf"\b(?:on\s+)?{month}\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+((?:19|20)\d{{2}}))?\b(?!\s*(?:days?|weeks?|months?))",
+         lambda m: _day_range(int(m.group(2)), MONTHS[m.group(1)], m.group(3), year_of)),
         (rf"\b(?:last|past|previous|trailing)\s+{num}\s+days?\b",
          lambda m: TimeRange((tomorrow - dt.timedelta(days=_num(m.group(1)))).isoformat(), tomorrow.isoformat(),
                              f"Last {_num(m.group(1))} days")),
@@ -107,6 +123,23 @@ def parse_time(text: str, today: dt.date) -> tuple:
         (r"\b(?:last|previous|prior)\s+week\b",
          lambda m: TimeRange((today - dt.timedelta(days=today.weekday() + 7)).isoformat(),
                              (today - dt.timedelta(days=today.weekday())).isoformat(), "Last week")),
+        # Ahead of today: leave plans, bookings, pipelines
+        (rf"\b(?:next|coming|upcoming)\s+{num}\s+(days?|weeks?|months?)\b",
+         lambda m: TimeRange(today.isoformat(), _ahead(today, _num(m.group(1)), m.group(2)).isoformat(),
+                             f"Next {_num(m.group(1))} {m.group(2).rstrip('s')}s")),
+        (r"\b(?:next|coming)\s+week\b",
+         lambda m: TimeRange((today + dt.timedelta(days=7 - today.weekday())).isoformat(),
+                             (today + dt.timedelta(days=14 - today.weekday())).isoformat(), "Next week")),
+        (r"\b(?:next|coming)\s+month\b",
+         lambda m: TimeRange(_add_months(_month_start(today), 1).isoformat(),
+                             _add_months(_month_start(today), 2).isoformat(),
+                             f"{_add_months(_month_start(today), 1):%B %Y}")),
+        (r"\b(?:next|coming)\s+quarter\b",
+         lambda m: _quarter_range((_add_months(_quarter_start(today), 3).month + 2) // 3,
+                                  _add_months(_quarter_start(today), 3).year)),
+        (r"\bnext\s+year\b",
+         lambda m: TimeRange(dt.date(today.year + 1, 1, 1).isoformat(), dt.date(today.year + 2, 1, 1).isoformat(),
+                             str(today.year + 1))),
         (r"\b(?:this|current)\s+month\b",
          lambda m: TimeRange(_month_start(today).isoformat(), tomorrow.isoformat(), "This month")),
         (r"\b(?:last|previous|prior)\s+month\b",
@@ -124,7 +157,8 @@ def parse_time(text: str, today: dt.date) -> tuple:
                              "Last year")),
         (r"\b(?:q([1-4])\s*(?:of\s*)?((?:19|20)\d{2})|((?:19|20)\d{2})\s*q([1-4]))\b",
          lambda m: _quarter_range(int(m.group(1) or m.group(4)), int(m.group(2) or m.group(3)))),
-        (r"\bq([1-4])\b", lambda m: _quarter_range(int(m.group(1)), _latest_year_for_quarter(int(m.group(1)), today))),
+        (r"\bq([1-4])\b", lambda m: _quarter_range(int(m.group(1)),
+                                                year_of(lambda y: dt.date(y, 3 * int(m.group(1)) - 2, 1), 3))),
         (r"\b(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\s+((?:19|20)\d{2})\b",
          lambda m: _month_range(MONTHS[m.group(1)], int(m.group(2)))),
         (r"\b(?:since|from)\s+((?:19|20)\d{2})\b",
@@ -133,8 +167,12 @@ def parse_time(text: str, today: dt.date) -> tuple:
         (r"\b((?:19|20)\d{2})\b",
          lambda m: TimeRange(dt.date(int(m.group(1)), 1, 1).isoformat(), dt.date(int(m.group(1)) + 1, 1, 1).isoformat(),
                              m.group(1))),
+        # A month named on its own ("what about January?"); not "may", which is usually a verb, nor abbreviations
+        (r"\b(?:(?:in|for|during|about)\s+)?(january|february|march|april|june|july|august|september|october|"
+         r"november|december)\b",
+         lambda m: _month_range(MONTHS[m.group(1)], year_of(lambda y: dt.date(y, MONTHS[m.group(1)], 1), 1))),
         (r"\b(?:in|for|during)\s+(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\b",
-         lambda m: _month_range(MONTHS[m.group(1)], _latest_year_for_month(MONTHS[m.group(1)], today))),
+         lambda m: _month_range(MONTHS[m.group(1)], year_of(lambda y: dt.date(y, MONTHS[m.group(1)], 1), 1))),
     ]
     for pattern, build in patterns:
         m = re.search(pattern, t)
@@ -153,6 +191,32 @@ def _month_range(month: int, year: int) -> TimeRange:
     return TimeRange(start.isoformat(), _add_months(start, 1).isoformat(), f"{calendar.month_name[month]} {year}")
 
 
+def _ahead(today: dt.date, n: int, unit: str) -> dt.date:
+    if unit.startswith("month"):
+        first = _add_months(today, n)
+        return first.replace(day=min(today.day, calendar.monthrange(first.year, first.month)[1]))
+    return today + dt.timedelta(days=n * (7 if unit.startswith("week") else 1))
+
+
+def _day_range(day: int, month: int, year: str | None, year_of) -> TimeRange:
+    y = int(year) if year else year_of(lambda y: dt.date(y, month, 1), 1)
+    start = dt.date(y, month, min(day, calendar.monthrange(y, month)[1]))
+    return TimeRange(start.isoformat(), (start + dt.timedelta(days=1)).isoformat(), f"{start.day} {start:%B %Y}")
+
+
+def _year_in_data(start_of, months: int, today: dt.date, coverage: tuple | None) -> int:
+    """The year of a month/quarter named without one: the latest that has started, unless that one has no data and
+    another nearby year's does."""
+    latest = today.year if start_of(today.year) <= today else today.year - 1
+    if not coverage or not coverage[0] or not coverage[1]:
+        return latest
+    lo, hi = (dt.date.fromisoformat(str(c)[:10]) for c in coverage)
+    in_data = lambda y: start_of(y) <= hi and _add_months(start_of(y), months) > lo
+    if in_data(latest):
+        return latest
+    return next((y for y in (latest + 1, latest - 1, latest + 2) if in_data(y)), latest)
+
+
 def _latest_year_for_quarter(q: int, today: dt.date) -> int:
     return today.year if dt.date(today.year, 3 * (q - 1) + 1, 1) <= today else today.year - 1
 
@@ -161,8 +225,13 @@ def _latest_year_for_month(month: int, today: dt.date) -> int:
     return today.year if month <= today.month else today.year - 1
 
 
-def default_trend_range(grain: str, today: dt.date) -> TimeRange:
+def default_trend_range(grain: str, today: dt.date, coverage: tuple | None = None) -> TimeRange:
     tomorrow = (today + dt.timedelta(days=1)).isoformat()
+    if coverage and coverage[1] and str(coverage[1])[:10] > today.isoformat():
+        # Planned data (leave, bookings) runs past today: a trend shows it all, not just the past.
+        lo, hi = (dt.date.fromisoformat(str(c)[:10]) for c in coverage)
+        return TimeRange(lo.isoformat(), (hi + dt.timedelta(days=1)).isoformat(),
+                         f"{lo:%B %Y} to {hi:%B %Y}, all the data")
     if grain == "day":
         return TimeRange((today - dt.timedelta(days=29)).isoformat(), tomorrow, "Last 30 days")
     if grain == "week":
@@ -204,6 +273,7 @@ class RuleParser:
     def __init__(self, model: SemanticModel, dimension_values: dict):
         """`dimension_values` maps dimension name -> list of distinct values (for filter detection)."""
         self.model = model
+        self.coverage = None  # (first, last) date in the data; the engine sets it
         terms = lambda items: sorted(
             ((normalize(s).strip(), name) for name, syns in items for s in syns), key=lambda x: -len(x[0]))
         self.metric_terms = terms((m["name"], m.get("synonyms", []) + [m["label"]]) for m in model.metrics.values())
@@ -268,10 +338,15 @@ class RuleParser:
                 break
 
         # 2. time range
-        time_range, span = parse_time(text, today)
+        time_range, span = parse_time(text, today, self.coverage)
+        all_time = False
         if span:
             consume(span)
             score += 1
+        elif ALL_TIME.search(text):  # explicitly no period: also stops the conversation's period carrying over
+            consume(ALL_TIME.search(text).group(0))
+            all_time = True
+            score += 0.5
         elif VAGUE_TIME.search(text):
             consume(VAGUE_TIME.search(text).group(0))
             if "time" not in clar:
@@ -285,6 +360,8 @@ class RuleParser:
         grain = None
         for pattern, g in GRAIN_PATTERNS:  # consume every time word: "monthly sales trend" uses "monthly" and "trend"
             m = re.search(pattern, text)
+            if m and self._inside_value(text, m):  # "annual leave" is a leave type, not a yearly breakdown
+                continue
             if m:
                 if grain is None:  # explicit grains come before "trend" in the list, so they win
                     grain = g
@@ -312,6 +389,9 @@ class RuleParser:
         before = text  # longest terms match first; the answer should follow the order the question names them
         for term, name, rx in self.metric_terms:
             m = rx.search(text)
+            v = m and self._value_overlapping(text, m)
+            if m and metrics and v and v[0] <= m.start() and m.end() <= v[1]:
+                continue  # "leave" inside "annual leave" once "leave bookings" was already read
             if m:
                 spot = next((h for h in rx.finditer(before)
                              if not any(h.start() < b and a < h.end() for a, b in taken)), None)
@@ -320,7 +400,12 @@ class RuleParser:
                 if name not in metrics:
                     metrics.append(name)
                     asked_at[name] = spot.start() if spot else len(before)
-                consume(m.group(0))
+                if v:  # "annual leave days": the leave-days measure, and the words "annual leave" stay for step 6
+                    (a, b), (va, vb) = m.span(), v
+                    text = (text[:a] + ("" if va < a else " ") + text[max(a, va):min(b, vb)]
+                            + ("" if vb > b else " ") + text[b:])
+                else:
+                    consume(m.group(0))
                 score += 1.5
         # 5b. A plural breakdown noun can mean "how many": "orders and customers by region" counts customers,
         # and so does "customers by region". "Top 5 customers", "sales by customer" and "among customers" don't.
@@ -361,11 +446,20 @@ class RuleParser:
 
         # 6. filters from known dimension values ("India", "excluding Strategy")
         filters: dict = {}
+        value_hits = []  # (the words matched, dimension) for single-meaning values: "directors" -> grade
         resolved = {r["term"]: r for r in clar.get("values", [])}
         for term, candidates, rx in self.value_terms:
             m = rx.search(text)
             if not m:
                 continue
+            if len(candidates) > 1 and term not in resolved:
+                # "no backfill arranged": the breakdown named right after the value says which "No" it is
+                after = text[m.end():].lstrip()
+                named = next(((d, dm.group(0)) for _, d, drx in self.dimension_terms
+                              for dm in [drx.match(after)] if dm and any(c[0] == d for c in candidates)), None)
+                if named:
+                    candidates = [c for c in candidates if c[0] == named[0]][:1]
+                    text = text[:m.end()] + " " + after.replace(named[1], " ", 1)
             consume(m.group(0))
             score += 1
             if len(candidates) > 1:  # the same word is a value of several dimensions
@@ -376,9 +470,32 @@ class RuleParser:
                     continue
             dim, value = candidates[0]
             op = "not_in" if m.group(1) else "in"
+            if op == "in":
+                value_hits.append((m.group(0)[len(m.group(1) or ""):].strip(), dim))
             f = filters.setdefault((dim, op), Filter(dim, op, []))
             if value not in f.values:
                 f.values.append(value)
+
+        # 6c. People within a group: "the 5 directors with the lowest utilization" ranks consultants who are
+        # directors; "which of them had the lowest" ranks the people (or groups) the previous answer was about.
+        people = None
+        if re.search(RANK_LOW + "|" + RANK_HIGH, before):
+            direction = "asc" if re.search(RANK_LOW, before) else "desc"
+            for words, dim in value_hits:
+                n = re.search(rf"\b(\d+|{'|'.join(NUMBER_WORDS)})\s+{re.escape(words)}\b", before)
+                entity = self._entity_of(dim)
+                if n and entity and not limit:
+                    limit, order_dir, people = _num(n.group(1)), direction, entity
+                    text = re.sub(rf"\b{re.escape(n.group(1))}\b", " ", text, count=1)
+                    score += 0.5
+                    break
+            them = re.search(r"\b(?:which|who)\s+(?:of\s+(?:them|those|these)|ones)\b|\bwho\b", text)
+            if not people and them:
+                people, order_dir, wants_rank = "them", direction, True
+                consume(them.group(0))
+        # "Who is on leave in January?" lists the people: grouped by the thing that is counted (names, not IDs).
+        who = not people and bool(re.search(r"^\W*who\b|\bwho\s+(?:is|are|was|were|will|has|have|had|took|takes)\b",
+                                            text))
 
         # 6b. "among consultants in India": "among" introduces who is counted. Its noun becomes a breakdown only
         # when nothing else is ("revenue among regions" still means by region).
@@ -402,12 +519,15 @@ class RuleParser:
                 score += 1
         if population and set(dims) - population:
             dims = [d for d in dims if d not in population]
+        if people and people != "them" and people not in dims:
+            dims.insert(0, people)
         if clar.get("dimension"):
             dims = [clar["dimension"]]
 
         # 8. assemble, with follow-up merging
         is_follow_up = context is not None and bool(context.metrics) and (
-            lowered.startswith(FOLLOW_UP_CUES) or (not metrics and score > 0 and len(lowered.split()) <= 6)
+            lowered.startswith(FOLLOW_UP_CUES) or people == "them"
+            or (not metrics and score > 0 and len(lowered.split()) <= 6)
         ) and not any(a["kind"] == "metric" for a in ambiguities)
         if is_follow_up:
             q = copy.deepcopy(context)
@@ -421,6 +541,8 @@ class RuleParser:
                 q.dimensions = []
             if time_range:
                 q.time_range = time_range
+            elif all_time:
+                q.time_range = None
             if grain:
                 q.time_grain = None if grain == "auto" and q.time_grain else (grain if grain != "auto" else "month")
             if compare:
@@ -430,7 +552,13 @@ class RuleParser:
                 q.filters = [x for x in q.filters if x.dimension != f.dimension] + [f]
             if limit:
                 q.limit, q.order_dir = limit, order_dir
+            if people == "them" and not dims:
+                # "Which of them": the groups already shown, or else the people inside the filtered group
+                q.dimensions = q.dimensions or [e for e in (self._entity_of(f.dimension) for f in q.filters) if e][:1]
         else:
+            if (people == "them" or who) and not dims:  # "who had the lowest ..." with nothing to refer back to
+                entities = self._entities()
+                dims = entities[:1] if len(entities) == 1 else dims
             q = SemanticQuery(
                 metrics=metrics,
                 dimensions=dims,
@@ -444,6 +572,14 @@ class RuleParser:
             )
             if not metrics and not any(a["kind"] == "metric" for a in ambiguities):
                 ambiguities.append({"kind": "metric", "term": None, "options": list(self.model.featured_metrics)})
+            carried = context.time_range if context is not None else None
+            if carried and not time_range and not all_time and not grain and "time" not in clar:
+                # Mid-conversation, a question that names no period means the one being discussed. Said out loud,
+                # with how to widen it, rather than silently switching to all data.
+                q.time_range = copy.deepcopy(carried)
+                when = (carried.label or f"{carried.start} to {carried.end}")
+                notes.append(f"Same period as your previous question: {when}. "
+                             "Say \u201call time\u201d to use all the data.")
 
         if q.explain:
             # "Why" compares two periods; the time question is asked rather than guessed.
@@ -457,7 +593,7 @@ class RuleParser:
                                          (today + dt.timedelta(days=1)).isoformat(), "Year to date")
                 notes.append("No period given for the comparison, so I used year to date.")
             if q.time_grain and not q.time_range:
-                q.time_range = default_trend_range(q.time_grain, today)
+                q.time_range = default_trend_range(q.time_grain, today, self.coverage)
                 notes.append(f"No period given for the trend, so I used {q.time_range.label.lower()}.")
             if limit and not q.dimensions and not q.time_grain:
                 ambiguities.append({"kind": "dimension", "term": None})
@@ -480,7 +616,35 @@ class RuleParser:
         if (not metrics and not dims and not filters and not time_range and not is_follow_up and not explain
                 and not any(a["kind"] == "metric" and a["term"] for a in ambiguities)):
             confidence = 0.0
-        return Interpretation(q, confidence, notes, is_follow_up, matched, ambiguities, claimed)
+        return Interpretation(q, confidence, notes, is_follow_up, matched, ambiguities, claimed, leftovers)
+
+    def _value_overlapping(self, text: str, m) -> tuple | None:
+        """The span of a value name of several words that shares words with this match without being it."""
+        for t, _, rx in self.value_terms:
+            if " " not in t:
+                continue
+            for h in rx.finditer(text):
+                if h.start() < m.end() and m.start() < h.end() and h.span() != m.span():
+                    return h.span()
+        return None
+
+    def _inside_value(self, text: str, m) -> bool:
+        """Is this match part of a longer value name in the question ("annual" in "Annual leave")?"""
+        word = m.group(0)
+        return any(word in t and len(t) > len(word) and any(h.start() <= m.start() and m.end() <= h.end()
+                                                           for h in rx.finditer(text))
+                   for t, _, rx in self.value_terms)
+
+    def _entities(self) -> list:
+        """Breakdowns that are things you count, such as consultants or customers."""
+        return list(dict.fromkeys(m["counts"] for m in self.model.metrics.values() if m.get("counts")))
+
+    def _entity_of(self, dim: str) -> str | None:
+        """The counted thing a value describes: a grade (Director) describes consultants. Same table, so same rows."""
+        if dim not in self.model.dimensions:
+            return None
+        join = self.model.dimensions[dim].get("join")
+        return next((e for e in self._entities() if e != dim and self.model.dimensions[e].get("join") == join), None)
 
 
 STOPWORDS = set("""
@@ -491,4 +655,6 @@ any some value values number numbers figure figures report data look like doing 
 split broken down level amount sum versus about latest current recent so far rank ranked ranking compare
 growth grow grew change changed increase decrease delta highest lowest most least best worst top bottom had now just only
 drop dropped fall fell decline declined up rise rose happen happened why driving drove caused
+same but instead also then again too
+booked book planned scheduled taken lose lost losing approval
 """.split())

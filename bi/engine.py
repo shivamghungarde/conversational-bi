@@ -1,6 +1,7 @@
 """The agent: question -> interpretation -> (clarify | governed query | driver analysis) -> answer."""
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 from . import explain, health, narrate, sqlguard
 from .llm import LocalInterpreter
 from .parser import RuleParser, default_trend_range, _add_months, _month_start, _quarter_start
-from .semantic import QueryError, SemanticModel, SemanticQuery, TimeRange, run
+from .semantic import Filter, QueryError, SemanticModel, SemanticQuery, TimeRange, run
 
 CONFIDENT = 0.5
 DRAFT_LABEL = "Unverified: written by the on-prem model, not by the governed definitions"
@@ -45,6 +46,15 @@ class SourceFailure(Exception):
     def __init__(self, q, started: float):
         super().__init__("source failure")
         self.q, self.started = q, started
+
+
+def _plain_problem(problem: str) -> str:
+    """Validation messages are written for the query builder; say what they mean for a question."""
+    if "at least one metric" in problem:
+        return "no measure in it matches one this data has."
+    if "Time range" in problem or "Invalid isoformat" in problem:
+        return "the period it implies doesn't make sense."
+    return problem[0].lower() + problem[1:] if problem else "it didn't fit the data."
 
 
 def guarded(snapshot=False):
@@ -118,6 +128,10 @@ class Engine:
         """Does the model still match the database? Also the baseline for spotting schema changes.
         Never raises: a check that can't run is itself reported."""
         with self._health_lock:
+            try:  # taken first: a write during the check is then noticed next time, not missed
+                version = self.source.version()
+            except Exception:
+                version = None
             path = self._snapshot_path()
             active, renames = self.model, self.renames
             try:
@@ -139,14 +153,13 @@ class Engine:
                 log.warning("%s: the semantic model matches the database again", self.id)
             self.health = report
             self._health_at = time.monotonic()
-            try:
-                self._health_version = self.source.version()
-            except Exception:
-                self._health_version = None
+            self._health_version = version
             return report
 
     def maybe_check_health(self) -> None:
-        """Re-check when the data file changed or the interval passed, so drift is caught while running."""
+        """Re-check when the data changed or the interval passed, so drift is caught while running. SQLite and
+        file sources report every write, so a change that gives wrong numbers without an error (text in a summed
+        column, a repeated lookup key) is caught before the next answer; PostgreSQL relies on the interval."""
         try:
             changed = self.source.version() != self._health_version
         except Exception:
@@ -249,8 +262,9 @@ class Engine:
                 values[name] = sorted((v for (v,) in fetched[:2000] if v is not None),
                                       key=str)
             self.dimension_values = values
-            self.rules = RuleParser(self.model, values)
-            self.llm = LocalInterpreter(self.model, values)
+            rules, llm = RuleParser(self.model, values), LocalInterpreter(self.model, values)
+            rules.coverage = llm.coverage = self._coverage()
+            self.rules, self.llm = rules, llm
             self._values_key = key
 
     def catalog(self) -> dict:
@@ -261,6 +275,17 @@ class Engine:
         cat.update(id=self.id, llm_enabled=self.llm.available, llm_error=self.llm.error, health=self.health_summary(),
                    source=self.source.type_word, freshness=self.freshness(), definitions=self._definitions())
         return cat
+
+    def _coverage(self) -> tuple | None:
+        t = self.model.time
+        if not t:
+            return None
+        try:
+            lo, hi = health._run(self.source.con, f"SELECT MIN({t['sql']}), MAX({t['sql']}) "
+                                                  + self.model.from_clause({t["join"]} if t.get("join") else ()))[0]
+        except Exception:
+            return None
+        return (str(lo)[:10], str(hi)[:10]) if lo and hi else None
 
     def freshness(self) -> dict:
         """When the data last changed, so every answer can say how current it is."""
@@ -309,13 +334,33 @@ class Engine:
                     if self.llm.sql_fallback:  # the model writes a guarded query; the answer is marked Unverified
                         return self._fallback(question, message, today, started, steps)
                     return self._not_covered(question, message, started, steps)
-                q, engine, notes = llm_q, "local-llm", []
-                interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
+                problem = self._reading_problem(llm_q)
+                if problem and interp.ambiguities:
+                    pass  # the rules' question ("which measure?") is more use than the model's unusable reading
+                elif problem:
+                    _step(steps, "Read the question", f"The on-prem language model's reading didn't fit the "
+                                                      f"semantic model ({problem.rstrip('.')})")
+                    return self._unanswerable(question, "I couldn't read that as a question about this data: "
+                                              + _plain_problem(problem) + " Try naming a measure (like "
+                                              + ", ".join(self.model.metrics[m]["label"].lower()
+                                                          for m in self.model.featured_metrics[:3])
+                                              + ") and a period.", started, steps)
+                else:
+                    q, engine, notes = llm_q, "local-llm", []
+                    interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
+                    # A value the question names exactly ("Granite Cloud Migration") is certain; a reading that
+                    # leaves it out answers about everything instead.
+                    for f in interp.matched["filters"]:
+                        if f["op"] == "in" and not any(x.dimension == f["dimension"] for x in q.filters):
+                            q.filters.append(Filter(f["dimension"], f["op"], list(f["values"])))
+                            notes.append(f"Kept the filter you named: {self.model.dimensions[f['dimension']]['label']}"
+                                         f" = {', '.join(map(str, f['values']))}.")
             except Exception as exc:  # local model down or returned bad JSON: use the rule parser's result
                 notes.append(f"The local language model was unavailable ({type(exc).__name__}); "
                              f"used the built-in interpreter.")
 
-        if interp.confidence == 0 and engine == "rules" and not clarifications and not self._real_choice(interp):
+        if (interp.confidence == 0 and engine == "rules" and not clarifications and not self._real_choice(interp)
+                and not (interp.follow_up and not interp.unread)):  # "compare with the previous month" builds on it
             _step(steps, "Read the question", "The built-in rules couldn't match it to the semantic model")
             return self._not_covered(
                 question,
@@ -357,7 +402,7 @@ class Engine:
                 q.time_range = _last_month(today)
             return self.explain(q, None, today, started)
         if q.time_grain and not q.time_range:
-            q.time_range = default_trend_range(q.time_grain, today)
+            q.time_range = default_trend_range(q.time_grain, today, self.rules.coverage)
         if q.compare and not q.time_range:
             q.time_range = TimeRange(dt.date(today.year, 1, 1).isoformat(),
                                      (today + dt.timedelta(days=1)).isoformat(), "Year to date")
@@ -403,6 +448,8 @@ class Engine:
         empty = all(r.get(m) is None for r in result["rows"] for m in q.metrics)  # also "one row of blanks"
         if empty and coverage.get("from"):
             answer += f" The data covers {coverage['from']} to {coverage['to']}."
+        elif empty and self.model.time:
+            answer += " The source has no data at all right now, so this is not a real zero."
         return {
             "ok": True,
             "type": "result",
@@ -579,14 +626,26 @@ class Engine:
     @staticmethod
     def _rules_cannot_answer(interp, clarifications) -> bool:
         """Hand the question to the language model when the rules can't read it: no confident reading, words
-        they couldn't apply, or no measure found. A real choice the user should make (which of two measures a
+        they couldn't apply, or no measure found. A follow-up the rules read in full stays with them. A real choice the user should make (which of two measures a
         vague word means, which of two values) is still asked, not guessed."""
         if clarifications:
+            return False
+        if interp.follow_up and not interp.ambiguities and not interp.unread:
+            # "Only for directors", "what about last quarter?": short, so the score is low, but every word was
+            # applied on top of the previous question. The rules keep its context; a model may not.
             return False
         if interp.confidence < CONFIDENT and not interp.ambiguities:
             return True
         return any(a["kind"] == "constraint" or (a["kind"] == "metric" and not a.get("term"))
                    for a in interp.ambiguities)
+
+    def _reading_problem(self, q: SemanticQuery) -> str | None:
+        """Why a model's reading can't run, in the semantic model's words, or None."""
+        try:
+            self.model.validate(copy.deepcopy(q))
+        except (QueryError, ValueError, TypeError) as exc:
+            return str(exc) or type(exc).__name__
+        return None
 
     @staticmethod
     def _real_choice(interp) -> bool:
@@ -626,8 +685,9 @@ class Engine:
             _step(steps, "Asked the on-prem model for SQL", f"It was unavailable ({type(exc).__name__})")
             return self._unanswerable(question, message, started, steps)
         if sql is None:
-            _step(steps, "Asked the on-prem model for SQL", "It said these tables can't answer the question")
-            return self._unanswerable(question, message, started, steps)
+            _step(steps, "Asked the on-prem model for SQL",
+                  "It said these tables can't answer the question" + (f": {note}" if note else ""))
+            return self._unanswerable(question, f"{message} {note}".strip() if note else message, started, steps)
         _step(steps, "Asked the on-prem model for SQL", "It saw table and column names only, never data rows")
         try:
             try:
@@ -701,7 +761,7 @@ class Engine:
     def _schema_for_llm(self, allowed: set) -> str:
         lines = ["Tables:"]
         for table in sorted(allowed):
-            lines.append(f"- {table}: " + ", ".join(f"{c} {t}".strip() for c, t in self.source.columns(table)))
+            lines.append(f"- {table}: " + ", ".join(f"{c} {t}".strip() for c, t in health.columns_of(self.source, table)))
         lines.append("Governed definitions (the alias before each dot is a table above):")
         alias = {self.model.spec["base_alias"]: sqlguard._bare(self.model.spec["base_table"])}
         alias.update({j["alias"]: sqlguard._bare(j["table"]) for j in self.model.joins.values()})
@@ -760,11 +820,12 @@ class Engine:
         self._log(out)
         return out
 
-    def _log(self, out: dict) -> None:
-        """Append every question to a local JSONL log: the raw material for improving synonyms and evals."""
+    def _log(self, out: dict, dataset: str | None = None) -> None:
+        """Append every question to a local JSONL log: the raw material for improving synonyms and evals.
+        `dataset` names a joined answer's link instead of this source."""
         if not self.log_path:
             return
-        entry = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "dataset": self.id,
+        entry = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "dataset": dataset or self.id,
                  "question": out.get("question"), "ok": out.get("ok"), "type": out.get("type"),
                  "engine": out.get("engine"), "confidence": out.get("confidence"), "query": out.get("query"),
                  "ambiguity": out.get("ambiguity"), "error": out.get("error"), "elapsed_ms": out.get("elapsed_ms")}

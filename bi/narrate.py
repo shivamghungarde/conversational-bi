@@ -311,12 +311,17 @@ def _when(q: SemanticQuery) -> str:
     return f"for {label.lower()}" if label else f"from {q.time_range.start} to {q.time_range.end}"
 
 
+FLAG_WORDS = {"yes", "no", "y", "n", "true", "false", "-", "n/a", "na", "none", "0", "1"}
+
+
 def _scope(model: SemanticModel, q: SemanticQuery) -> str:
     if not q.filters:
         return ""
     parts = []
     for f in q.filters:
         vals = " and ".join(map(str, f.values))
+        if all(str(v).strip().lower() in FLAG_WORDS for v in f.values):  # "for No" says nothing: name the column
+            vals = f"{model.dimensions[f.dimension]['label']} = {vals}" if f.dimension in model.dimensions else vals
         parts.append(f"excluding {vals}" if f.op == "not_in" else f"for {vals}")
     return " " + ", ".join(parts)
 
