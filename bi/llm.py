@@ -29,7 +29,7 @@ import urllib.request
 import http.client
 from urllib.parse import urlparse
 
-from .parser import parse_time
+from .parser import ALL_TIME, parse_time
 from .semantic import GRAINS, SemanticModel, SemanticQuery
 
 # Local models can take a few seconds per reading; set BI_LOCAL_LLM_TIMEOUT for slower hardware.
@@ -232,6 +232,8 @@ class LocalInterpreter:
         query = SemanticQuery.from_dict(data)
         if period is not None:
             query.time_range = period
+        elif ALL_TIME.search(question.lower()):  # "all time": no period, not one the model makes up
+            query.time_range = None
         return query, ""
 
     # ---- guarded SQL fallback ------------------------------------------------

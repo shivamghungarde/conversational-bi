@@ -621,3 +621,18 @@ I ran an 11-question conversation in the app with `llama3.1:8b`, each question b
 - `tests/test_follow_ups.py`: 5 conversation tests with the rules alone.
 - `tests/test_fallback.py`: follow-ups make no model call, and an absent measure is refused while a derived one is allowed.
 - Full suite: `Ran 257 tests`, `OK`; UI checks 26, ruff passes.
+
+**Resolved later the same day: the conversation's period carries over.** A question that names no period now keeps
+the period being discussed, with a note: "Same period as your previous question: Last month. Say 'all time' to use
+all the data."
+
+- **Not carried:** without a conversation, or when the question names its own period. A trend also picks its own span.
+- **"Why":** a "why" question uses the period being discussed instead of asking.
+- **"All time":** a new phrase that widens a question (or a follow-up) to all data. It also stops the model from
+  inventing a date range. In the run, the model had made up an "All time" range and dropped the top 5.
+- **Follow-up cue words** ("same", "but", "instead", "also", "then", "again", "too") are read as filler, so "Same,
+  but all time" stays with the rules.
+- **Checked in the app:** "Show the 5 directors with the lowest utilization" after a "last month" question listed
+  last month's 5 directors (Rohan Nguyen at 40.3% first). "Same, but all time" kept the 5. The "why" that followed
+  asked which periods to compare.
+- **Tests:** 7 more. Full suite: `Ran 264 tests`, `OK`.

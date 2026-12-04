@@ -321,6 +321,12 @@ class InterpreterTests(FallbackTestCase):
         query, _ = self.engine.llm.interpret("wombat sales", today=TODAY)  # no period named: none invented
         self.assertIsNone(query.time_range)
 
+    def test_all_time_is_no_period_rather_than_one_the_model_makes_up(self):
+        self.llm.semantic = {"metrics": ["sales"], "time_range": {"start": "1900-01-01", "end": "2100-01-01",
+                                                                  "label": "All time"}}
+        query, _ = self.engine.llm.interpret("wombat sales of all time", today=TODAY)
+        self.assertIsNone(query.time_range)
+
     def test_output_is_bounded_and_only_essentials_are_required(self):
         schema = self.engine.llm.schema
         props = schema["properties"]

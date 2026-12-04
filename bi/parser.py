@@ -34,6 +34,8 @@ UP_WORDS = re.compile(r"\b(rise|rose|increase|increased|grow|grew|up|jump|jumped
                       r"improved|gain|gained|spike|spiked)\b")
 RANK_LOW = r"\b(?:lowest|least|worst|bottom|smallest|weakest|fewest)\b"
 RANK_HIGH = r"\b(?:highest|most|best|top|largest|biggest|strongest)\b"
+ALL_TIME = re.compile(r"\b(?:all[ -]time|ever|across all (?:available )?data|over all (?:available )?data|"
+                      r"since (?:the start|records began))\b")
 VAGUE_TIME = re.compile(r"\b(recently|recent|lately|of late|these days|nowadays)\b")
 
 
@@ -272,9 +274,14 @@ class RuleParser:
 
         # 2. time range
         time_range, span = parse_time(text, today)
+        all_time = False
         if span:
             consume(span)
             score += 1
+        elif ALL_TIME.search(text):  # explicitly no period: also stops the conversation's period carrying over
+            consume(ALL_TIME.search(text).group(0))
+            all_time = True
+            score += 0.5
         elif VAGUE_TIME.search(text):
             consume(VAGUE_TIME.search(text).group(0))
             if "time" not in clar:
@@ -448,6 +455,8 @@ class RuleParser:
                 q.dimensions = []
             if time_range:
                 q.time_range = time_range
+            elif all_time:
+                q.time_range = None
             if grain:
                 q.time_grain = None if grain == "auto" and q.time_grain else (grain if grain != "auto" else "month")
             if compare:
@@ -477,6 +486,14 @@ class RuleParser:
             )
             if not metrics and not any(a["kind"] == "metric" for a in ambiguities):
                 ambiguities.append({"kind": "metric", "term": None, "options": list(self.model.featured_metrics)})
+            carried = context.time_range if context is not None else None
+            if carried and not time_range and not all_time and not grain and "time" not in clar:
+                # Mid-conversation, a question that names no period means the one being discussed. Said out loud,
+                # with how to widen it, rather than silently switching to all data.
+                q.time_range = copy.deepcopy(carried)
+                when = (carried.label or f"{carried.start} to {carried.end}")
+                notes.append(f"Same period as your previous question: {when}. "
+                             "Say \u201call time\u201d to use all the data.")
 
         if q.explain:
             # "Why" compares two periods; the time question is asked rather than guessed.
@@ -535,4 +552,5 @@ any some value values number numbers figure figures report data look like doing 
 split broken down level amount sum versus about latest current recent so far rank ranked ranking compare
 growth grow grew change changed increase decrease delta highest lowest most least best worst top bottom had now just only
 drop dropped fall fell decline declined up rise rose happen happened why driving drove caused
+same but instead also then again too
 """.split())

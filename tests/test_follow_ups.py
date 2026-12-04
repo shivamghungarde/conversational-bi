@@ -22,7 +22,7 @@ TODAY = dt.date(2026, 12, 4)
 LAST_MONTH = {"start": "2026-11-01", "end": "2026-12-01", "label": "Last month"}
 
 
-class ConversationTests(unittest.TestCase):
+class DemoConversation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
@@ -40,6 +40,8 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         return res
 
+
+class ConversationTests(DemoConversation):
     def test_a_conversation_keeps_its_context(self):
         res = self.ask("What was utilization by practice last month?")
         res = self.ask("Only for directors", res["query"])
@@ -81,6 +83,56 @@ class ConversationTests(unittest.TestCase):
     def test_who_means_the_people_when_there_is_one_kind(self):
         res = self.ask("Who had the lowest utilization last month?")
         self.assertEqual((res["query"]["dimensions"], res["query"]["order_dir"]), (["consultant"], "asc"))
+
+
+class PeriodTests(DemoConversation):
+    """A question that names no period keeps the one being discussed, and says so; "all time" widens it."""
+
+    def setUp(self):
+        self.last_month = self.ask("What was utilization by practice last month?")["query"]
+
+    def same_period_note(self, res):
+        return [n for n in res["notes"] if n.startswith("Same period as your previous question")]
+
+    def test_a_new_question_without_a_period_keeps_the_conversations(self):
+        res = self.ask("Show the 5 directors with the lowest utilization", self.last_month)
+        self.assertEqual(res["query"]["time_range"]["label"], "Last month")
+        (note,) = self.same_period_note(res)
+        self.assertIn("Last month", note)
+        self.assertIn("all time", note)
+        fresh = self.ask("Show the 5 directors with the lowest utilization last month")
+        self.assertEqual(res["rows"], fresh["rows"])
+
+    def test_all_time_widens_it(self):
+        for question in ("Show the 5 directors with the lowest utilization of all time", "Only for directors, all time"):
+            with self.subTest(question=question):
+                res = self.ask(question, self.last_month)
+                self.assertIsNone(res["query"]["time_range"])
+                self.assertEqual(self.same_period_note(res), [])
+
+    def test_same_but_all_time_keeps_everything_else(self):
+        top5 = self.ask("Show the 5 directors with the lowest utilization", self.last_month)
+        res = self.ask("Same, but all time", top5["query"])
+        self.assertIsNone(res["query"]["time_range"])
+        self.assertEqual((res["query"]["limit"], res["query"]["dimensions"]), (5, ["consultant"]))
+        res = self.engine.ask("Why did revenue drop?", context=res["query"], today=TODAY)  # all time has no "before"
+        self.assertEqual(res["type"], "clarify")
+
+    def test_a_named_period_or_a_trend_is_not_overridden(self):
+        res = self.ask("Revenue by client this year", self.last_month)
+        self.assertEqual(res["query"]["time_range"]["label"], "This year")
+        res = self.ask("Monthly revenue trend", self.last_month)  # a trend picks its own span
+        self.assertNotEqual(res["query"]["time_range"]["label"], "Last month")
+        self.assertEqual(self.same_period_note(res), [])
+
+    def test_why_uses_the_period_being_discussed_instead_of_asking(self):
+        res = self.ask("Why did revenue drop?", self.last_month)
+        self.assertEqual(res["type"], "explain")
+        self.assertEqual(res["query"]["time_range"]["label"], "Last month")
+
+    def test_without_a_conversation_nothing_is_carried(self):
+        res = self.ask("Show the 5 directors with the lowest utilization")
+        self.assertIsNone(res["query"]["time_range"])
 
 
 if __name__ == "__main__":
