@@ -102,7 +102,7 @@ class ReliabilityTests(unittest.TestCase):
         reading.confidence, reading.ambiguities = 0.2, []
         with patch.object(llm, "available", new=True), \
                 patch.object(llm, "interpret", side_effect=ConnectionRefusedError("down")), \
-                patch.object(self.engine.rules, "parse", return_value=reading):
+                patch.object(type(self.engine.rules), "parse", return_value=reading):  # survives a parser rebuild
             res = self.engine.ask("revenue by practice", today=TODAY)
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["engine"], "rules")

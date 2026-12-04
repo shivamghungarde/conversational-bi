@@ -85,7 +85,8 @@ class GovernedPathTests(unittest.TestCase):
         """The rules read something, but not confidently, so the local model is asked."""
         reading = self.engine.rules.parse("revenue", today=TODAY)
         reading.confidence, reading.ambiguities = 0.2, []
-        return patch.object(self.engine.rules, "parse", return_value=reading)
+        # The class, not the instance: the engine may rebuild its parser when dimension values refresh.
+        return patch.object(type(self.engine.rules), "parse", return_value=reading)
 
     def test_a_model_reading_is_validated_like_any_other(self):
         bad = [SemanticQuery(metrics=["salary_of_ceo"]), SemanticQuery(metrics=["revenue"], dimensions=["password"])]
