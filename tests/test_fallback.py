@@ -395,8 +395,13 @@ class SwitchedOffTests(FallbackTestCase):
         super().setUp()
         self.saved = self.engine.llm.sql_fallback
         self.engine.llm.sql_fallback = self.interpreter(BI_SQL_FALLBACK="0").sql_fallback
+        # The engine rebuilds its interpreter from the environment when its value cache expires (VALUES_TTL), which
+        # can happen mid-test on a slow runner: keep the switch off in the environment too, so a rebuild keeps it.
+        self.env_off = patch.dict("os.environ", {"BI_SQL_FALLBACK": "0"})
+        self.env_off.start()
 
     def tearDown(self):
+        self.env_off.stop()
         self.engine.llm.sql_fallback = self.saved
 
     def test_on_by_default_and_off_with_zero(self):
