@@ -113,8 +113,9 @@ def analyse(model: SemanticModel, con, q: SemanticQuery, claimed: str | None = N
     ranking.sort(key=lambda x: -x["score"])
 
     trend = _trend(model, con, q, cur_tr, prev_tr, statements)
+    history = _history(model, con, base, prev_tr, q.compare or "previous_period", m, statements)
     sections = _narrate(model, m, cur, prev, delta, abs_delta, cur_tr, prev_tr, drivers, ranking, trend, claimed,
-                        ratio, today)
+                        ratio, today, history)
     return {
         "type": "explain",
         "metric": m,
@@ -133,6 +134,31 @@ def analyse(model: SemanticModel, con, q: SemanticQuery, claimed: str | None = N
         "trend": trend,
         "sql": statements,
     }
+
+
+def _unit(tr: TimeRange, compare: str) -> str:
+    """What one step of the comparison is called: "month", "quarter", "year"... ("period" when it has no name)."""
+    if compare == "previous_year":
+        return "year"
+    start, end = dt.date.fromisoformat(tr.start), dt.date.fromisoformat(tr.end)
+    if start.day == 1 and end.day == 1:
+        months = (end.year - start.year) * 12 + end.month - start.month
+        return {1: "month", 3: "quarter", 6: "half-year", 12: "year"}.get(months, "period")
+    return {1: "day", 7: "week"}.get((end - start).days, "period")
+
+
+def _history(model, con, base, prev_tr, compare, m, statements) -> dict:
+    """The same measure for the periods before the previous one, at the comparison's own length (months for a month
+    change, years for a year-on-year change), so "how it happened" compares like with like."""
+    steps = {"month": 5, "quarter": 4, "half-year": 3, "year": 3, "week": 6, "day": 7}.get(_unit(prev_tr, compare), 4)
+    rows, tr = [], prev_tr
+    for _ in range(steps):
+        tr = shift_range(tr, compare)
+        value = (_fetch(model, con, base, tr, (), statements) or [{}])[0].get(m)
+        if value is None:
+            break
+        rows.append({"label": _period_name(tr), "value": value})
+    return {"unit": _unit(prev_tr, compare), "rows": rows[::-1]}
 
 
 def _trend(model, con, q, cur_tr, prev_tr, statements) -> dict:
@@ -200,7 +226,7 @@ def _period_name(tr: TimeRange) -> str:
 
 
 def _narrate(model, m, cur, prev, delta, abs_delta, cur_tr, prev_tr, drivers, ranking, trend, claimed, ratio,
-             today) -> list:
+             today, history=None) -> list:
     meta = model.metrics[m]
     label, kind = meta["label"], meta["format"]
     pct = model.is_percent(m)
@@ -221,28 +247,50 @@ def _narrate(model, m, cur, prev, delta, abs_delta, cur_tr, prev_tr, drivers, ra
     if ratio:
         num, den = ratio["numerator"], ratio["denominator"]
         n_ch, d_ch = change(model, num, cur.get(num), prev.get(num)), change(model, den, cur.get(den), prev.get(den))
-        what += (f" {model.metrics[num]['label']} were {change_phrase(n_ch)} while "
-                 f"{model.metrics[den]['label'].lower()} were {change_phrase(d_ch)}.")
+        be = lambda name: "were" if model.metrics[name]["label"].lower().endswith("s") else "was"
+        what += (f" {model.metrics[num]['label']} {be(num)} {change_phrase(n_ch)} while "
+                 f"{model.metrics[den]['label'].lower()} {be(den)} {change_phrase(d_ch)}.")
     sections.append({"title": "What happened", "text": what[0].upper() + what[1:]})
 
-    # ---- how it happened (shape of the trend) ----
-    rows = [r for r in trend["rows"] if r["value"] is not None]
-    before = [r for r in rows if r["segment"] is None and r["period"] < (next(
-        (x["period"] for x in rows if x["segment"] == "previous"), "9999"))]
+    # ---- how it happened: this change against the periods before it, at the same length ----
+    vals = [r["value"] for r in (history or {}).get("rows", [])]
+    unit = (history or {}).get("unit", "period")
     how = ""
-    if len(before) >= 2:
-        vals = [r["value"] for r in before]
+    if len(vals) >= 2:
         lo, hi = min(vals), max(vals)
+        n = f"{len(vals)} {unit}s"
+        span = f"{fmt(lo, kind)}–{fmt(hi, kind)}"
         steady = (hi - lo) < (0.02 if pct else 0.08 * max(abs(hi), 1e-9))
-        if steady:
-            how = (f"Before this, {label.lower()} had been steady at {fmt(lo, kind)}–{fmt(hi, kind)} "
-                   f"for {len(before)} {trend['grain']}s, so this is a break from the pattern, not a long slide.")
-        elif all(b["value"] >= a["value"] for a, b in zip(before, before[1:])):
-            how = f"It had already been rising for {len(before)} {trend['grain']}s before this."
-        elif all(b["value"] <= a["value"] for a, b in zip(before, before[1:])):
-            how = f"It continues a decline that has run for {len(before)} {trend['grain']}s."
+        tol = (0.002 if pct else 0.01 * max(abs(hi), 1e-9))
+        p_in, c_in = lo - tol <= prev[m] <= hi + tol, lo - tol <= cur[m] <= hi + tol
+        rising = all(b >= a for a, b in zip(vals, vals[1:] + [prev[m]]))
+        falling = all(b <= a for a, b in zip(vals, vals[1:] + [prev[m]]))
+        side = lambda v: "below" if v < lo else "above"
+        gap = lambda v: 0 if lo - tol <= v <= hi + tol else min(abs(v - lo), abs(v - hi))
+        if steady and not p_in and c_in:
+            how = (f"{_period_name(prev_tr)} was {side(prev[m])} the usual {span} of the {n} before it, so this is "
+                   "largely a return to normal.")
+        elif steady and not p_in and not c_in and side(prev[m]) == side(cur[m]) and gap(cur[m]) < gap(prev[m]) * 0.75:
+            how = (f"{_period_name(prev_tr)} was {side(prev[m])} the usual {span} of the {n} before it; this moves "
+                   "back toward that range without reaching it.")
+        elif steady and not p_in and not c_in and side(prev[m]) == side(cur[m]):
+            how = (f"Both {_period_name(prev_tr)} and {_period_name(cur_tr)} sit {side(cur[m])} the {span} of the {n} "
+                   f"before, so the level shifted in {_period_name(prev_tr)} and hasn't returned.")
+        elif steady and c_in:
+            how = f"It stayed within the {span} range of the {n} before."
+        elif steady and not flat:
+            how = (f"Before this, {label.lower()} had been steady at {span} for {n}, so this is a break from that "
+                   f"pattern, not part of a long {'slide' if abs_delta < 0 else 'climb'}.")
+        elif rising and abs_delta > 0 and not flat:
+            how = f"It continues a rise that has run for {n}."
+        elif falling and abs_delta < 0 and not flat:
+            how = f"It continues a decline that has run for {n}."
+        elif rising and abs_delta < 0 and not flat:
+            how = f"This breaks a rise that had run for {n}."
+        elif falling and abs_delta > 0 and not flat:
+            how = f"This reverses a decline that had run for {n}."
         else:
-            how = f"Over the prior {len(before)} {trend['grain']}s it moved between {fmt(lo, kind)} and {fmt(hi, kind)}."
+            how = f"Over the {n} before, it moved between {fmt(lo, kind)} and {fmt(hi, kind)}."
     if cur_tr.end > today.isoformat():
         how += (" " if how else "") + f"Note that {_period_name(cur_tr)} is still in progress."
     if how:
@@ -266,7 +314,8 @@ def _narrate(model, m, cur, prev, delta, abs_delta, cur_tr, prev_tr, drivers, ra
                          f"{'below' if (x['current'] or 0) < (cur.get(m) or 0) else 'above'} the average at "
                          f"{fmt(x['current'], kind)}")
         elif x["previous"] is not None and x["current"] is not None:
-            share_txt = f", {share:.0f}% of the change" if 0 < share <= 100 else ""
+            share_txt = (f", {share:.0f}% of the change" if 0 < share <= 100
+                         else ", more than the whole net change" if share > 100 else "")
             parts.append(f"{x['member']} ({unit(x['contribution'])}{share_txt}): "
                          f"{label.lower()} went from {fmt(x['previous'], kind)} to {fmt(x['current'], kind)}")
         else:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import datetime as dt
 import json
 import re
@@ -331,8 +332,7 @@ class Engine:
                 if llm_q is None:
                     _step(steps, "Read the question", "The built-in rules and the on-prem language model "
                                                       "couldn't express it with the governed definitions")
-                    if self.llm.sql_fallback:  # the model writes a guarded query; the answer is marked Unverified
-                        return self._fallback(question, message, today, started, steps)
+                    # Model-written SQL only runs when the user picks it: _not_covered offers that as a button.
                     return self._not_covered(question, message, started, steps)
                 problem = self._reading_problem(llm_q)
                 if problem and interp.ambiguities:
@@ -345,6 +345,11 @@ class Engine:
                                               + ", ".join(self.model.metrics[m]["label"].lower()
                                                           for m in self.model.featured_metrics[:3])
                                               + ") and a period.", started, steps)
+                elif self._unknown_values(llm_q):
+                    term, dim = self._unknown_values(llm_q)
+                    _step(steps, "Read the question", "The on-prem language model named a value that isn't in the data")
+                    return self._unanswerable(question, f"“{term}” isn't a {self.model.dimensions[dim]['label'].lower()}"
+                                              " in this data, so I haven't answered.", started, steps)
                 else:
                     q, engine, notes = llm_q, "local-llm", []
                     interp.ambiguities = [] if llm_q.metrics else interp.ambiguities
@@ -379,28 +384,36 @@ class Engine:
             self._log(out)
             return out
 
+        scope_notes = self.apply_defaults(q, question)
         if q.explain:
             out = self.explain(q, interp.claimed_direction, today, started)
         else:
-            out = self.query(q, started=started)
-        out.update(question=question, engine=engine, notes=notes + out.get("notes", []),
+            out = self.query(q, started=started, defaults=False)
+        out.update(question=question, engine=engine, notes=notes + scope_notes + out.get("notes", []),
                    confidence=round(interp.confidence, 2), steps=steps + out.get("steps", []))
         if engine != "rules":
             out["model"] = self.llm.model_name  # which language model read the question
+            out["prompt_version"] = self.llm.prompt_version
+            if out.get("ok") and out.get("answer"):  # said in the answer itself, not only in the steps
+                out["answer"] = f"Read by the on-prem model as: {self._reading(q)}. " + out["answer"]
         self._log(out)
         return out
 
     @guarded(snapshot=True)
-    def query(self, q, started: float | None = None, today: dt.date | None = None) -> dict:
+    def query(self, q, started: float | None = None, today: dt.date | None = None, defaults: bool = True) -> dict:
         """Run a structured query directly (custom breakdowns, chip edits). No interpretation step."""
         started = started or time.perf_counter()
         today = today or dt.date.today()
         if isinstance(q, dict):
             q = SemanticQuery.from_dict(q)
+        scope_notes = self.apply_defaults(q) if defaults else []
         if q.explain:
             if not q.time_range:
                 q.time_range = _last_month(data_anchor(today, self.rules.coverage))
-            return self.explain(q, None, today, started)
+            out = self.explain(q, None, today, started)
+            if out.get("ok") and scope_notes:
+                out["notes"] = scope_notes + out.get("notes", [])
+            return out
         if q.time_grain and not q.time_range:
             q.time_range = default_trend_range(q.time_grain, today, self.rules.coverage)
         if q.compare and not q.time_range:
@@ -471,7 +484,7 @@ class Engine:
             "steps": steps + [{"title": "Wrote the answer", "detail": "Plain-English template filled from the result; "
                                                                       "no language model"}],
             **({"partial": {"left_out": [d for d, _ in dropped]}} if dropped else {}),
-            "notes": followed + (["Only the first groups are displayed; totals include all matching data."] if result.get("truncated") else [])
+            "notes": scope_notes + followed + (["Only the first groups are displayed; totals include all matching data."] if result.get("truncated") else [])
                      + self._period_notes(period) + self._definition_notes(),
             "elapsed_ms": _ms(started),
         }
@@ -541,6 +554,9 @@ class Engine:
         kind = amb["kind"]
         tomorrow = (today + dt.timedelta(days=1)).isoformat()
         draft = self._draft_option(question)
+        if kind == "message":  # the rules know exactly what is wrong ("29 February 2026 isn't a date")
+            return {"ok": True, "type": "clarify", "question": question, "prompt": amb["prompt"],
+                    "options": amb.get("options", []), "ambiguity": kind, "elapsed_ms": _ms(started)}
         if kind == "constraint":
             words = (amb["term"] or "").split()
             quoted = ", ".join(f"‘{w}’" for w in words[:6]) + (" and more" if len(words) > 6 else "")
@@ -559,7 +575,8 @@ class Engine:
             opts = [{"label": f"{v} ({self.model.dimensions[d]['label']})",
                      "clarification": {"values": [{"term": amb["term"], "dimension": d, "value": v}]}}
                     for d, v in amb["options"]]
-            prompt = f"“{amb['term'].strip()}” matches more than one thing. Which do you mean?"
+            prompt = (f"“{amb['term'].strip()}” matches more than one thing. Which do you mean?" if len(opts) > 1
+                      else f"Did you mean {opts[0]['label']}?")
         elif kind == "time":
             ranges = [
                 TimeRange(_month_start(today).isoformat(), tomorrow, "This month"),
@@ -623,6 +640,38 @@ class Engine:
         names = [self.model.spec["base_table"]] + [j["table"] for j in self.model.joins.values()]
         return {sqlguard._bare(n) for n in names}
 
+    ALL_STATUSES = re.compile(r"\b(?:all|any|every)\s+(?:statuses|status|states|bookings|requests)\b|"
+                              r"\bwhatever\s+(?:the\s+)?status\b|\bregardless\s+of\s+status\b")
+
+    def apply_defaults(self, q: SemanticQuery, question: str = "") -> list:
+        """The model's default filters (approved leave only), unless the query already filters that field or the
+        question asks for every status. "Including pending" adds to the default rather than replacing it.
+        Changes `q` in place; returns notes that say what was counted."""
+        notes = []
+        lowered = (question or "").lower()
+        for d in self.model.spec.get("default_filters") or []:
+            dim = d.get("dimension")
+            if dim not in self.model.dimensions:
+                continue
+            mine = [f for f in q.filters if f.dimension == dim]
+            label = self.model.dimensions[dim]["label"]
+            included = [f for f in mine if f.op == "in" and re.search(
+                r"\b(?:includ\w*|incl\.?|plus|as well as|and also)\s+(?:the\s+)?(?:"
+                + "|".join(re.escape(str(v).lower()) for v in f.values) + r")\b", lowered)]
+            if included:
+                for f in included:
+                    f.values = list(dict.fromkeys(list(d["values"]) + list(f.values)))
+                notes.append(f"Counting {', '.join(map(str, included[0].values))} ({label}).")
+                continue
+            if mine or dim in q.dimensions:  # filtered or broken down by status already: every status is shown
+                continue
+            if self.ALL_STATUSES.search(lowered):
+                notes.append(f"Counting every {label.lower()}, as asked.")
+                continue
+            q.filters.append(Filter(dim, "in", list(d["values"])))
+            notes.append(d.get("note") or f"Counting {', '.join(map(str, d['values']))} only ({label}).")
+        return notes
+
     @staticmethod
     def _rules_cannot_answer(interp, clarifications) -> bool:
         """Hand the question to the language model when the rules can't read it: no confident reading, words
@@ -639,6 +688,22 @@ class Engine:
         return any(a["kind"] == "constraint" or (a["kind"] == "metric" and not a.get("term"))
                    for a in interp.ambiguities)
 
+    def _unknown_values(self, q: SemanticQuery) -> tuple | None:
+        """A filter value a model reading names that the data doesn't have: (value, dimension), or None. Values that
+        match apart from letter case are corrected to the data's spelling."""
+        for f in q.filters:
+            known = {str(v).lower(): v for v in self.dimension_values.get(f.dimension, [])}
+            if not known:
+                continue
+            fixed = []
+            for v in f.values:
+                hit = known.get(str(v).strip().lower())
+                if hit is None:
+                    return str(v), f.dimension
+                fixed.append(hit)
+            f.values = fixed
+        return None
+
     def _reading_problem(self, q: SemanticQuery) -> str | None:
         """Why a model's reading can't run, in the semantic model's words, or None."""
         try:
@@ -650,7 +715,7 @@ class Engine:
     @staticmethod
     def _real_choice(interp) -> bool:
         """A vague word with several governed meanings ("performance"): ask which one, even if nothing else matched."""
-        return any(a["kind"] == "metric" and a.get("term") for a in interp.ambiguities)
+        return any((a["kind"] == "metric" and a.get("term")) or a["kind"] == "message" for a in interp.ambiguities)
 
     def _asks_why(self, question: str) -> bool:
         return self.rules.parse(question).query.explain
@@ -796,7 +861,11 @@ class Engine:
             return None
         open_from = today.replace(day=1)
         end = (tr.get("end") if isinstance(tr, dict) else getattr(tr, "end", None)) if tr else None
-        includes_open = end is None or str(end)[:10] > open_from.isoformat()
+        start = (tr.get("start") if isinstance(tr, dict) else getattr(tr, "start", None)) if tr else None
+        open_to = _add_months(open_from, 1).isoformat()
+        # Overlaps the open month: ends after it starts, and (a future-only period doesn't) starts before it ends
+        includes_open = end is None or (str(end)[:10] > open_from.isoformat()
+                                         and (start is None or str(start)[:10] < open_to))
         return {"close": "month", "open_from": open_from.isoformat(), "open_label": f"{open_from:%B %Y}",
                 "includes_open": includes_open}
 
@@ -846,7 +915,13 @@ class Engine:
         entry = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "dataset": dataset or self.id,
                  "question": out.get("question"), "ok": out.get("ok"), "type": out.get("type"),
                  "engine": out.get("engine"), "confidence": out.get("confidence"), "query": out.get("query"),
-                 "ambiguity": out.get("ambiguity"), "error": out.get("error"), "elapsed_ms": out.get("elapsed_ms")}
+                 "ambiguity": out.get("ambiguity"), "error": out.get("error"), "elapsed_ms": out.get("elapsed_ms"),
+                 # Enough to reconstruct how an answer was produced without the question text: which model and
+                 # instructions read it, which definitions compiled it, and a fingerprint of the SQL that ran.
+                 "model": out.get("model"), "prompt_version": out.get("prompt_version"),
+                 "definitions": (out.get("definitions") or {}).get("version"),
+                 "verified": out.get("verified", out.get("type") in ("result", "explain", "linked")),
+                 "sql_sha256": _sql_hash(out.get("sql")), "sql": out.get("sql")}
         try:
             with _LOG_LOCK:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -857,6 +932,7 @@ class Engine:
                     entry.pop("question", None)
                     entry.pop("query", None)
                     entry.pop("error", None)
+                    entry.pop("sql", None)  # its hash stays
                 fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a") as fh:
                     fh.write(json.dumps(entry, default=str) + "\n")
@@ -883,6 +959,13 @@ def _step(steps: list, title: str, detail: str = "") -> None:
 
 def _plural(n: int, word: str) -> str:
     return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def _sql_hash(statements) -> str | None:
+    if not statements:
+        return None
+    text = json.dumps([{"sql": x.get("sql"), "params": x.get("params")} for x in statements], sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def _ms(started: float) -> float:

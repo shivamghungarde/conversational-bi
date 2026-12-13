@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ask Your Data</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -50,6 +51,12 @@
     <form method="dialog"><button class="close" aria-label="Close">×</button></form>
     <h2>What you can ask</h2>
     <div id="help-body"></div>
+    <h3>Pilot data</h3>
+    <p class="dialog-sub">Kept on this machine. Send these files to the pilot owner when asked.</p>
+    <p class="help-exports">
+      <a class="soft-btn" href="/api/export/feedback.csv" download="pilot-feedback.csv">Download feedback (CSV)</a>
+      <a class="soft-btn" href="/api/export/usage.csv" download="pilot-usage.csv">Download usage counts (CSV)</a>
+    </p>
   </dialog>
 
   <dialog id="sources">
@@ -76,10 +83,21 @@
         <div class="viz"></div>
         <div class="meta-row">
           <button type="button" class="link-btn explore-btn" hidden>Explore</button>
+          <span class="trust" hidden></span>
           <span class="source-tag" hidden></span>
           <button type="button" class="link-btn refresh" hidden title="Re-run against the latest data">Refresh</button>
+          <span class="feedback" hidden>
+            <span class="feedback-label">Was this right?</span>
+            <button type="button" class="link-btn fb-right">Right</button>
+            <button type="button" class="link-btn fb-wrong">Wrong</button>
+          </span>
           <span class="asof"></span>
         </div>
+        <form class="fb-note" hidden>
+          <label class="sr-only">What was wrong?</label>
+          <input type="text" maxlength="500" placeholder="What was wrong? (optional, stays on this machine)">
+          <button type="submit" class="soft-btn">Send</button>
+        </form>
         <div class="explore" hidden>
           <div class="chips"></div>
           <div class="controls"></div>

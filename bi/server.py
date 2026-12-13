@@ -11,11 +11,11 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import ROOT, Settings
-from .contracts import AskRequest, QueryRequest
+from .contracts import AskRequest, FeedbackRequest, QueryRequest
 from .registry import Registry, build_registry
 from .service import BIService
 
@@ -131,6 +131,11 @@ def use_case(fn):
     return wrapped
 
 
+def _csv(text: str, name: str) -> Response:
+    return Response(text, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+
+
 def create_app(settings: Optional[Settings] = None, registry: Optional[Registry] = None) -> FastAPI:
     settings = settings or Settings.from_env()
     if registry is not None and registry.settings != settings:
@@ -217,6 +222,21 @@ def create_app(settings: Optional[Settings] = None, registry: Optional[Registry]
     @use_case
     def query(request: Request, body: QueryRequest):
         return request.app.state.service.query(body.model_dump(exclude_none=True))
+
+    @app.post("/api/feedback")
+    @use_case
+    def feedback(request: Request, body: FeedbackRequest):
+        return request.app.state.service.feedback(body.model_dump(exclude_none=True))
+
+    @app.get("/api/export/feedback.csv")
+    @use_case
+    def export_feedback(request: Request):
+        return _csv(request.app.state.service.feedback_csv(), "pilot-feedback.csv")
+
+    @app.get("/api/export/usage.csv")
+    @use_case
+    def export_usage(request: Request):
+        return _csv(request.app.state.service.usage_csv(), "pilot-usage.csv")
 
     @app.post("/api/upload")
     async def upload(request: Request, x_filename: str = Header(default=""), x_data_classification: str = Header(default="")):

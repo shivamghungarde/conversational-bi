@@ -204,7 +204,22 @@ fails, then stops. Drafted answers stay **Unverified**: check the SQL shown with
 - **Ask why:** "Why did utilization drop last month?", "What drove the change in revenue this quarter?". The
   answer is split into what happened, how it happened (trend with the compared periods shaded) and why (a driver
   chart you can switch between practice, region, grade and so on).
-- **Follow up:** "now by region", "what about India?", "why?".
+- **Follow up:** "now by region", "what about India?", "show revenue instead" (keeps the filters and top N),
+  "and the month before?", "what happened next month?" (counted from the period on screen), "how did that compare
+  to last year?", "why?".
+- **Compare and span periods:** "August 2026 vs September 2026", "how did utilization change from Q2 to Q3",
+  "revenue from August to October 2026", "between 1 Aug and 30 Sep", "H1 2026", "FY2025", "week of 21 December".
+  A comparison runs a period against the one just before it or the same period a year earlier; others are explained,
+  not guessed. A date that doesn't exist ("29 February 2026") is refused.
+- **Leave trackers count approved bookings** when the file has a Status column with Approved in it. The answer says
+  so; ask for "all statuses", "including pending", or name a status to change it. Set `"default_filters": []` in the
+  file's `.semantic.json` to turn this off.
+- **Mark answers right or wrong:** each answer has Right / Wrong buttons (with an optional note). Feedback is saved on
+  this machine in `data/synthetic/feedback.jsonl`. The **?** dialog downloads it, and per-day usage counts (no question
+  text), as CSV files for the pilot owner.
+- **Know what can't be answered:** budget, forecast and target questions are declined plainly, a partial name
+  ("Juniper") is offered as a choice, and a status question with no period ("how is utilization doing?") uses the
+  latest full month against the month before, and says so.
 - **Answer clarifying questions** with one click.
 - **Make custom breakdowns instantly** with the breakdown, trend, metric and compare controls. Click any table
   value to drill into it.
@@ -215,8 +230,11 @@ fails, then stops. Drafted answers stay **Unverified**: check the SQL shown with
   compiled SQL, read-only run, narration) followed by the exact SQL, and each answer shows its "as of" time. The
   open/closed choice is remembered.
 - **Go beyond the model, carefully:** with a local model configured, a question the built-in rules can't read goes
-  to the model. It is first read into the governed query; when the governed definitions can't express it, the model
-  drafts a guarded query and the answer is clearly marked Unverified. A blocked draft shows what was refused and why.
+  to the model. It is first read into the governed query (the answer then starts "Read by the on-prem model as …").
+  A measure the data doesn't have ("satisfaction") and a value it doesn't have are refused, not swapped. When the
+  governed definitions can't express a question, **Something else: let the on-prem model try** is offered; only if
+  you pick it does the model draft a guarded query, and the answer is clearly marked Unverified. The model is sent
+  the question and field names only, never data values. A blocked draft shows what was refused and why.
   Without a local model, the agent names the words it couldn't apply and asks you to rephrase.
 - **Start from examples:** sample questions come from the dataset's semantic model through `/api/samples`, rotate
   in the input placeholder (Alt + Enter accepts one) and appear as starter cards on an empty screen.
@@ -277,6 +295,9 @@ web/                UI (vanilla HTML/CSS/JS, no build step)
 | POST | `/api/ask` | `{dataset, question, context?, context_dataset?, clarifications?}` | `type` of `result`, `explain` or `clarify`, plus the `dataset` that answered. `dataset: "auto"` routes the question to the source whose measures match it, and asks which source to use when several fit. |
 | POST | `/api/query` | `{dataset, query}` | runs a structured query (custom breakdowns) |
 | POST | `/api/upload` | raw file, `X-Filename` and `X-Data-Classification: synthetic` headers | adds a CSV/Excel dataset |
+| POST | `/api/feedback` | `{verdict: "right"\|"wrong", note?, question?, answer?, dataset?, answer_type?, engine?, definitions?, query?}` | saves a pilot user's verdict on this machine |
+| GET | `/api/export/feedback.csv` | | every saved verdict, spreadsheet-safe |
+| GET | `/api/export/usage.csv` | | questions per day by outcome, and verdicts per day; no question text |
 
 The versioned API schema is available at `/api/openapi.json`. Invalid request fields return 422; malformed JSON returns 400; oversized bodies return 413. Responses never echo invalid submitted values.
 
@@ -296,6 +317,13 @@ node tests/test_ui.cjs
 ```
 
 The GitHub workflow repeats these on Python 3.9, 3.12 and 3.13, and runs a separate synthetic PostgreSQL service.
+
+**Manager question accuracy (REQ-09).** `.venv/bin/python tests/evaluate_questions.py` asks every case in
+`docs/evaluation/manager_questions.json` (single questions and follow-up chains) on freshly built synthetic data and
+checks each answer against SQL written by hand on the raw tables. It prints the pass rate for the rules alone and,
+when `BI_LOCAL_LLM_URL` is set, with the model, listing each failure, and writes `manager_results.csv` and
+`manager_run.json`. `tests/test_manager_questions.py` runs the same set as a test. Add the agreed pilot questions to
+the JSON file.
 
 **Scenario evaluation.** `docs/evaluation/scenarios.csv` holds the architecture assessment's 200 stable scenario IDs.
 Each is linked to the regression tests that check it on the synthetic fixtures, or to none, with any gap stated.

@@ -212,3 +212,20 @@ def sample_questions(metrics: list, dimensions: list, time_dim) -> list:
         qs.append(f"{m0} by {ds[2]['label'].lower()}")
     qs.append("How many records are there?")
     return qs
+
+
+STATUS = re.compile(r"(^|_)(status|approval|approval_status|state)$")
+
+
+def status_defaults(spec: dict, values_of) -> list:
+    """Bookings with a status column (Approved / Pending / Rejected) count approved rows unless the question asks
+    otherwise. `values_of(dimension)` returns that dimension's distinct values. Returns default_filters entries."""
+    for d in spec.get("dimensions", []):
+        if not STATUS.search(d["name"]):
+            continue
+        approved = [v for v in values_of(d["name"]) if str(v).strip().lower() == "approved"]
+        if approved:
+            return [{"dimension": d["name"], "values": approved,
+                     "note": f"Counting {approved[0]} only ({d['label']}). Ask for “all statuses”, or name a "
+                             "status, to include others."}]
+    return []

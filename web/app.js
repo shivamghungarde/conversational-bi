@@ -233,7 +233,7 @@ function renderSources() {
   $("#sources-text").replaceChildren(
     chosen ? chosen.label : "All sources",
     ...(chosen ? [typeBadge(chosen.type)] : []),
-    ...(latest ? [h("span", { class: "refreshed" }, refreshedAt(latest))] : []));
+    ...(latest ? [h("span", { class: "refreshed" }, `Data updated ${refreshedAt(latest)}`)] : []));
   btn.title = (latest ? `Last refreshed ${new Date(String(latest).replace(" ", "T")).toLocaleString()}` : "")
     + (review.length ? `${latest ? " · " : ""}${review[0].text}` : "");
   $("#sources-list").replaceChildren(...state.datasets.map((d) => {
@@ -279,7 +279,8 @@ function renderHelp() {
       h("li", {}, "A number: “What is utilization this month?”"),
       h("li", {}, "A comparison: “Revenue by client this quarter”, “Top 5 clients by revenue”"),
       h("li", {}, "A change: “Why did utilization drop last month?”"),
-      h("li", {}, "A follow-up: “now by region”, “what about India?”")),
+      h("li", {}, "Two periods: “Utilization in August vs September 2026”, “Revenue from Q2 to Q3 2026”"),
+      h("li", {}, "A follow-up: “now by region”, “what about India?”, “and the month before?”")),
   );
 }
 $("#help-btn").addEventListener("click", () => $("#help").showModal());
@@ -348,6 +349,7 @@ async function submit(question, clarifications, msg) {
     const res = await api("/api/ask", { question, context: msg.origin.context, context_dataset: msg.origin.contextDataset,
                                         clarifications: clarifications || null }, msg.origin.dataset);
     if (res.ok && res.query) { state.context = res.query; state.contextDataset = res.dataset && res.dataset.id; }
+    msg.question = question;
     render(msg, res, { question, clarifications });
   } catch (err) {
     render(msg, { ok: false, error: "The server didn't respond. Is it still running?" });
@@ -392,6 +394,9 @@ function render(msg, res, origin, keepExplore) {
   $(".explore-btn", el).hidden = true;
   $(".refresh", el).hidden = true;
   $(".source-tag", el).hidden = true;
+  $(".trust", el).hidden = true;
+  $(".feedback", el).hidden = true;
+  $(".fb-note", el).hidden = true;
   $(".asof", el).textContent = "";
   VW = Math.max(280, Math.round($(".body", el).clientWidth - 34));
   msg.width = VW;
@@ -498,6 +503,53 @@ function setupMeta(msg, res, open) {
   const f = res.freshness;
   const notes = (res.notes || []).filter((n) => !n.startsWith("Building on"));
   $(".asof", el).textContent = [f ? `As of ${refreshedAt(f.checked_at, true)}` : "", ...notes].filter(Boolean).join(" · ");
+  // Trust in words, not only a colour: governed, draft definitions, or unverified model-written SQL.
+  const trust = $(".trust", el), t = trustOf(res);
+  trust.hidden = false;
+  trust.className = `trust ${t.kind}`;
+  trust.textContent = t.label;
+  trust.title = t.title;
+  setupFeedback(msg, res);
+}
+
+function trustOf(res) {
+  if (res.type === "draft" || res.verified === false)
+    return { kind: "unverified", label: "Unverified", title: "Written by the on-prem model, not by the governed definitions" };
+  const d = res.definitions || {};
+  if (d.status === "draft")
+    return { kind: "draft", label: "Draft definitions", title: "Inferred from the file: review measures and units before relying on them" };
+  if (res.engine === "local-llm")
+    return { kind: "model", label: "Governed · read by model", title: "The on-prem model read the question; the answer uses the governed definitions" };
+  return { kind: "governed", label: "Governed", title: "Compiled from the semantic model's definitions" };
+}
+
+// Right / wrong on each answer, saved on this machine for the pilot's accuracy count.
+function setupFeedback(msg, res) {
+  const el = msg.el, box = $(".feedback", el), form = $(".fb-note", el);
+  box.hidden = false;
+  form.hidden = true;
+  const label = $(".feedback-label", el);
+  label.textContent = "Was this right?";
+  const right = $(".fb-right", el), wrong = $(".fb-wrong", el);
+  right.disabled = wrong.disabled = false;
+  const send = async (verdict, note) => {
+    right.disabled = wrong.disabled = true;
+    try {
+      const r = await api("/api/feedback", {
+        verdict, note: note || "", question: (msg.origin && msg.origin.question) || msg.question || "",
+        answer: String(res.answer || "").slice(0, 4000), dataset: res.dataset ? res.dataset.id : null,
+        answer_type: res.type || null, engine: res.engine || null,
+        definitions: res.definitions ? String(res.definitions.version || "") : null, query: res.query || null,
+      }, "");
+      label.textContent = r.ok ? `Marked ${verdict}. Saved on this machine.` : "Couldn't save that.";
+    } catch (e) {
+      label.textContent = "Couldn't save that.";
+    }
+    form.hidden = true;
+  };
+  right.onclick = () => send("right");
+  wrong.onclick = () => { form.hidden = false; $("input", form).focus(); };
+  form.onsubmit = (e) => { e.preventDefault(); send("wrong", $("input", form).value.trim()); $("input", form).value = ""; };
 }
 
 function renderResult(msg, res) {
@@ -877,7 +929,11 @@ function exportCsv(cols, rows, trust) {
   if (t.partial && t.partial.left_out && t.partial.left_out.length) meta.push(["Left out", t.partial.left_out.join("; ")]);
   for (const note of t.notes || []) meta.push(["Note", note]);
   const line = (vals) => vals.map(csvCell).join(",");
-  return [...meta.map(line), "", line(cols.map((c) => c.label)), ...rows.map((r) => line(cols.map((c) => r[c.name])))].join("\n");
+  // Percentages as on screen (77.07, not 0.7707), with the unit in the header.
+  const pct = (c) => c.format === "percent" || c.format === "pts";
+  const head = cols.map((c) => c.format === "percent" ? `${c.label} (%)` : c.format === "pts" ? `${c.label} (pts)` : c.label);
+  const value = (c, v) => (pct(c) && typeof v === "number" ? Math.round(v * 1e6) / 1e4 : v);
+  return [...meta.map(line), "", line(head), ...rows.map((r) => line(cols.map((c) => value(c, r[c.name]))))].join("\n");
 }
 
 // ---------- table ----------

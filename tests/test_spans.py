@@ -36,6 +36,11 @@ ROWS = [
 ]
 
 
+def _own(filters: list) -> list:
+    """The filters a question asked for, without the model's default (approved bookings only, QC-06)."""
+    return [f for f in filters if f != {"dimension": "status", "op": "in", "values": ["Approved"]}]
+
+
 def write_tracker(folder: Path) -> Path:
     path = folder / "Team Leave Tracker Dec26-Jan27.csv"
     with open(path, "w", newline="") as fh:
@@ -88,10 +93,22 @@ class TrackerTests(unittest.TestCase):
 
     def test_a_person_off_twice_on_one_day_is_one_day_off(self):
         self.assertEqual(self.ask("total leave days")["rows"][0]["days"], 9)
-        self.assertEqual(self.ask("leave bookings")["rows"][0]["row_count"], 5)
+        self.assertEqual(self.ask("leave bookings for all statuses")["rows"][0]["row_count"], 5)
+
+    def test_approved_bookings_are_counted_unless_asked_otherwise(self):
+        # QC-06: a Pending booking is not leave yet. The default is said in the answer, and can be widened.
+        res = self.ask("leave bookings")
+        self.assertEqual(res["rows"][0]["row_count"], 4)
+        self.assertIn({"dimension": "status", "op": "in", "values": ["Approved"]}, res["query"]["filters"])
+        self.assertTrue(any(n.startswith("Counting Approved only") for n in res["notes"]))
+        self.assertEqual(self.ask("leave bookings for all statuses")["rows"][0]["row_count"], 5)
+        self.assertEqual(self.ask("leave bookings including pending")["rows"][0]["row_count"], 5)
+        self.assertEqual(self.ask("pending leave bookings")["rows"][0]["row_count"], 1)
+        by_status = self.ask("leave bookings by status")
+        self.assertEqual({r["status"]: r["row_count"] for r in by_status["rows"]}, {"Approved": 4, "Pending": 1})
 
     def test_per_booking_numbers_are_spread_not_repeated(self):
-        res = self.ask("total working days")
+        res = self.ask("total working days for all statuses")
         self.assertAlmostEqual(res["rows"][0]["working_days"], 10)  # the column's own total, not one per day
 
     def test_vocabulary(self):
@@ -115,7 +132,7 @@ class TrackerTests(unittest.TestCase):
     def test_a_value_name_beats_a_grain_word_and_a_measure_word(self):
         res = self.ask("who is on annual leave in january")
         q = res["query"]
-        self.assertEqual(q["filters"], [{"dimension": "leave_type", "op": "in", "values": ["Annual leave"]}])
+        self.assertEqual(_own(q["filters"]), [{"dimension": "leave_type", "op": "in", "values": ["Annual leave"]}])
         self.assertIsNone(q["time_grain"])  # "annual" is part of the leave type
         self.assertEqual(q["time_range"]["label"], "January 2027")  # the January in the data
         self.assertEqual({r["employee_name"]: r["days"] for r in res["rows"]}, {"Asha Rao": 3})
@@ -124,7 +141,7 @@ class TrackerTests(unittest.TestCase):
 
     def test_a_shared_value_is_settled_by_the_breakdown_named_next_to_it(self):
         res = self.ask("leave days with no backfill arranged")  # Billable Project is also "No"
-        self.assertEqual(res["query"]["filters"], [{"dimension": "backfill_arranged", "op": "in", "values": ["No"]}])
+        self.assertEqual(_own(res["query"]["filters"]), [{"dimension": "backfill_arranged", "op": "in", "values": ["No"]}])
         self.assertEqual(res["query"]["dimensions"], [])
         self.assertIn("for Backfill Arranged = No", res["answer"])  # not "for No"
         self.assertEqual(res["rows"][0]["days"], 6)  # Asha's six days (her second booking repeats one); Dana: a weekend
@@ -196,7 +213,7 @@ class ModelReadingTests(unittest.TestCase):
     def test_a_value_the_question_names_is_kept(self):
         res = self.run_with({"metrics": ["days"], "dimensions": []}, "share of Harbor Plan capacity zxqv")
         self.assertEqual(res["engine"], "local-llm", res)
-        self.assertEqual(res["query"]["filters"], [{"dimension": "current_project", "op": "in", "values": ["Harbor Plan"]}])
+        self.assertEqual(_own(res["query"]["filters"]), [{"dimension": "current_project", "op": "in", "values": ["Harbor Plan"]}])
         self.assertTrue(any("Kept the filter" in n for n in res["notes"]))
 
     def test_an_unusable_reading_is_refused_in_plain_words(self):

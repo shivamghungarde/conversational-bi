@@ -17,7 +17,7 @@ const document = {
 let code = fs.readFileSync(require('node:path').join(__dirname, '../web/app.js'), 'utf8');
 code = code.slice(0, code.lastIndexOf('\nboot().catch'));
 code += `
-globalThis.apiUnderTest = { state, drill, csvCell, exportCsv, yRange, barChart, lineChart, fmt, memberColor, healthNote };
+globalThis.apiUnderTest = { state, drill, csvCell, exportCsv, yRange, barChart, lineChart, fmt, memberColor, healthNote, trustOf };
 globalThis.captureFollowUps = () => { followUp = (label, query, dataset) => { globalThis.lastFollowUp = {query, dataset}; }; };
 `;
 const ctx = { document, console, setInterval(){}, setTimeout(){}, clearInterval(){}, clearTimeout(){}, window:{} };
@@ -65,4 +65,12 @@ const governed=t.exportCsv(cols,rows,{engine:'rules',truncated:false,partial:{le
 assert.match(meta(governed,'Definitions'),/1\.0\.0\+abc \(demo, changed since review\)/);cases++;
 assert.match(meta(governed,'Status'),/^Governed/);assert.match(meta(governed,'Complete'),/^Yes/);assert.match(meta(governed,'Left out'),/Industry/);cases++;
 assert.match(meta(t.exportCsv(cols,rows,undefined),'Status'),/^Unknown/);cases++;  // never success-shaped by default
+// QC-26: percentages export as on screen, with the unit in the header
+const pctCsv=t.exportCsv([{name:'region',label:'Region'},{name:'utilization',label:'Utilization',format:'percent'}],[{region:'India',utilization:0.770724}],{engine:'rules'});
+const pl=pctCsv.split('\n');assert.equal(pl[pl.indexOf('')+1],'"Region","Utilization (%)"');assert.equal(pl[pl.indexOf('')+2],'"India","77.0724"');cases++;
+// QC-21: trust is said in words
+assert.equal(t.trustOf({type:'result',definitions:{status:'demo'},engine:'rules'}).label,'Governed');
+assert.equal(t.trustOf({type:'result',definitions:{status:'draft'}}).label,'Draft definitions');
+assert.equal(t.trustOf({type:'draft',verified:false}).label,'Unverified');
+assert.equal(t.trustOf({type:'result',definitions:{status:'demo'},engine:'local-llm'}).label,'Governed · read by model');cases++;
 console.log('Frontend QC: '+cases+' behaviour checks passed.');

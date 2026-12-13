@@ -78,14 +78,17 @@ def build(db_path: Path) -> None:
 def ensure(db_path: Path) -> None:
     """Build the database if it is missing or was built from different sample files."""
     if db_path.exists():
+        con = None
         try:
             con = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
             (stored,) = con.execute("SELECT fingerprint FROM snapshot").fetchone()
-            con.close()
             if stored == fingerprint():
                 return
-        except sqlite3.Error:
+        except (sqlite3.Error, TypeError):
             pass
+        finally:
+            if con is not None:
+                con.close()
     build(db_path)
 
 

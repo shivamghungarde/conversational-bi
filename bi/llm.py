@@ -20,6 +20,7 @@ Off unless configured:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import ipaddress
 import json
 import os
@@ -98,6 +99,9 @@ def _schema(model: SemanticModel) -> dict:
         "properties": {
             "answerable": {"type": "boolean"},
             "reason": {"type": "string", "maxLength": 300},
+            # The quantity asked about, in the question's own words: checked so a measure the data doesn't have
+            # ("satisfaction") is refused rather than answered with another one.
+            "measure": {"type": "string", "maxLength": 80},
             # Bounded, so constrained decoding can't run a small model on until it hits its token limit.
             "metrics": {"type": "array", "maxItems": 3, "items": {"type": "string", "enum": list(model.metrics)}},
             "dimensions": {"type": "array", "maxItems": 3, "items": {"type": "string", "enum": dims}},
@@ -120,7 +124,7 @@ def _schema(model: SemanticModel) -> dict:
             "rank_dimension": nullable({"type": "string", "enum": dims}),
         },
         # Only what every answer needs: a required field is one a small model feels it must fill in.
-        "required": ["answerable", "reason", "metrics", "dimensions"],
+        "required": ["answerable", "reason", "measure", "metrics", "dimensions"],
     }
 
 
@@ -152,10 +156,11 @@ def _system(model: SemanticModel, dimension_values: dict) -> str:
         f"Model: {model.label}. Metrics:",
     ]
     lines += [f"- {m['name']}: {m['label']}. {m.get('description', '')}" for m in model.metrics.values()]
-    lines.append("Dimensions:")
+    lines.append("Dimensions (field names only; no data values are sent):")
     for d in model.dimensions.values():
-        vals = ", ".join(sorted(map(str, dimension_values.get(d["name"], [])))[:40])
-        lines.append(f"- {d['name']}: {d['label']}. Values: {vals}")
+        lines.append(f"- {d['name']}: {d['label']}.")
+    lines.append("For a filter, copy the value exactly as the question writes it; it is checked against the data.")
+    lines.append("'measure' is the quantity the question asks about, in the question's own words ('' if none).")
     return "\n".join(lines)
 
 
@@ -217,6 +222,9 @@ class LocalInterpreter:
             self.url = ""
         self.schema = _schema(model)
         self.system = _system(model, dimension_values)
+        # Recorded with every model-read answer, so the log says which instructions produced it.
+        self.prompt_version = hashlib.sha256(json.dumps([self.system, self.schema], sort_keys=True).encode()
+                                             ).hexdigest()[:12]
 
     @property
     def available(self) -> bool:
@@ -241,6 +249,10 @@ class LocalInterpreter:
         if not data.pop("answerable", True):
             return None, data.get("reason") or "That isn't something the data model covers yet."
         data.pop("reason", None)
+        missing = unknown_measure(str(data.pop("measure", "") or ""), self.model, "")
+        if missing:  # the model picked a governed measure for something the data doesn't measure
+            return None, (f"This data has nothing that measures {missing}, so I haven't answered with a different "
+                          "measure in its place.")
         query = SemanticQuery.from_dict(data)
         if period is not None:
             query.time_range = period

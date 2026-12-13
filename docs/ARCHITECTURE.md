@@ -59,8 +59,8 @@ LangChain nor a vector database is needed for this flow.
 - These declarations are provenance records, **not content detection, anonymisation or access control**. A user
   can misdeclare data. Only use fabricated records without real identifiers, free-text employee information or
   links back to actual people. Renaming employees in a real export is not sufficient for this demo's boundary.
-- Localhost is the default, with no identity service or multi-user roles. Network binding needs explicit opt-in;
-  the demo itself has no authentication. Conversation history remains in the browser session.
+- Localhost only, with no identity service or multi-user roles. Binding to a network address is refused
+  (`bi/config.py`) because the demo has no authentication; lifting that needs an identity boundary first. Conversation history remains in the browser session.
 - Preserve read-only queries, bound parameters, request/import limits, origin checks and private minimal logs.
   Synthetic data does not make malformed queries or hostile files safe.
 
