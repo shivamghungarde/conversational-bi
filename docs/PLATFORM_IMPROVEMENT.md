@@ -811,3 +811,23 @@ two-source question.
 The tests cover the two example questions, people left out on either side, names that differ, the status and
 labels, the question log, a broken definition, the refusal (the local model is never asked), routing for one-source
 and two-source questions, and link validation. Full suite: `Ran 306 tests`, `OK`. `ruff check .` is clean.
+
+### Follow-up: relative dates on old data (8 December 2026)
+
+After "Monthly sales trend in 2021", the follow-up "What was the reason for increase in sales in the last few months"
+came back Unverified and empty: "last few months" wasn't read, the model's query counted from today (2026) while the
+data ends in December 2021, and a single query can't explain a change.
+
+**Changes:**
+- "Few" and "several" mean 3, "couple" means 2. After a question about an earlier period they count back from that
+  period's end, with a note saying so.
+- "Last month", "last 3 months", "last quarter" and trends with no period count back from the end of the data when
+  the usual period starts after it. The label says "the latest in the data". "This month" and "today" still mean now.
+- A month named without a year is found in old data ("November" is November 2021).
+- "Why" questions never go to model-written SQL, and the "let the model try" option isn't offered for them.
+- A drafted query that finds nothing says so and gives the dates the source covers.
+- The local model is told what dates the data covers.
+
+**Tests:** `tests/test_relative_dates.py` (8 tests); one expectation in `tests/test_fallback.py` changed on purpose.
+Full suite: `Ran 314 tests`, `OK`.
+

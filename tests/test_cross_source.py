@@ -71,7 +71,7 @@ class CrossSourceTests(unittest.TestCase):
             ["E0999", "Pat Visitor", "Strategy", "Harbor Plan", "Annual leave", "2026-12-21", "2026-12-21", 1, "Approved"],
             # January: two Granite Cloud Migration team members (3 + 2 days) and one person not on the team
             [tracker_id(cls.g1), name(cls.g1), "Cloud", "Granite Cloud Migration", "Annual leave", "2027-01-04", "2027-01-06", 3, "Approved"],
-            [tracker_id(cls.g2), name(cls.g2), "Cloud", "Granite Cloud Migration", "Sick leave", "2027-01-11", "2027-01-12", 2, "Pending"],
+            [tracker_id(cls.g2), name(cls.g2), "Cloud", "Granite Cloud Migration", "Sick leave", "2027-01-11", "2027-01-12", 2, "Approved"],
             [tracker_id(cls.january_only), name(cls.january_only), "Cloud", "Bench", "Annual leave", "2027-01-11", "2027-01-11", 1, "Approved"],
         ]
         path = cls.tmp / "Team Leave Tracker Dec26-Jan27.csv"
@@ -130,6 +130,7 @@ class CrossSourceTests(unittest.TestCase):
         self.assertIn("the latest closed month", notes)
         self.assertIn("Capacity = team members × working days", notes)
         self.assertIn("1 other person", notes)  # leave in January, but not on the team
+        self.assertIn("counting Approved only", notes)  # QC-06: the tracker's default is said on joined answers too
 
     # ---- governed and labelled ---------------------------------------------------------------------------------
 

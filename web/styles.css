@@ -10,7 +10,7 @@
   --border-strong: #ddd4c7;
   --text: #1f1a17;
   --text-2: #5f5650;
-  --text-3: #7d746d;
+  --text-3: #6b635c;  /* 5.2:1 on the page background (WCAG AA for small text) */
   --ink: #1e1716;              /* primary pill buttons */
   --ink-hover: #3a302d;
   --accent: #3f4bb0;           /* indigo, from the logo */
@@ -297,3 +297,21 @@ dialog li b { color: var(--text); font-weight: 600; }
 .synthetic-confirm { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 13px; }
 .soft-btn:disabled { opacity: .5; cursor: not-allowed; }
 @media (max-width: 520px) { .brand { flex-wrap: wrap; gap: 5px; font-size: 16px; } .demo-label { font-size: 10px; } }
+
+/* ---- trust in words (QC-21) and pilot feedback (QC-13) ---- */
+.trust { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; letter-spacing: .02em;
+  padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); }
+.trust::before { content: "✓"; font-weight: 700; }
+.trust.draft::before, .trust.model::before { content: "◐"; }
+.trust.unverified::before { content: "!"; }
+.trust.draft { border-color: #e7c89a; background: #fdf4e6; color: #6e4a12; }
+.trust.model { border-color: #c8d3f0; background: #f2f5fd; color: #2c3f73; }
+.trust.unverified { border-color: #efb9b0; background: #fdeeeb; color: #8a2a1c; }
+.feedback { display: inline-flex; align-items: center; gap: 8px; }
+.feedback-label { color: var(--text-3); }
+.feedback .link-btn:disabled { opacity: .5; cursor: default; }
+.fb-note { display: flex; gap: 8px; margin-top: 8px; }
+.fb-note input { flex: 1; min-width: 0; border: 1px solid var(--border-strong); border-radius: 999px; padding: 6px 12px;
+  font: inherit; font-size: 13px; background: var(--surface); }
+.help-exports { display: flex; flex-wrap: wrap; gap: 8px; }
+.help-exports a { text-decoration: none; }

@@ -134,7 +134,9 @@ def main() -> int:
         w.writerows(rows)
 
     from bi.semantic import SemanticModel
-    definitions = {p.stem: SemanticModel.load(p).version for p in sorted((ROOT / "semantic").glob("*.json"))}
+    # semantic/ also holds links.json (cross-source joins), which is not a semantic model
+    definitions = {p.stem: SemanticModel.load(p).version for p in sorted((ROOT / "semantic").glob("*.json"))
+                   if "metrics" in json.loads(p.read_text())}
     gates = {}
     for r in rows:
         gates.setdefault(r["gate"], Counter())[r["status"]] += 1

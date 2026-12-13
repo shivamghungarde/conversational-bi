@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 *.egg-info/
 .ruff_cache/
+.DS_Store
+.qc-transfer/

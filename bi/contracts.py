@@ -78,3 +78,16 @@ class AskRequest(Contract):
 class QueryRequest(Contract):
     dataset: Optional[StrictStr] = None
     query: QueryInput
+
+
+class FeedbackRequest(Contract):
+    """A pilot user's verdict on one answer, kept on this machine (REQ-13)."""
+    verdict: Literal["right", "wrong"]
+    question: StrictStr = Field(default="", max_length=500)
+    answer: StrictStr = Field(default="", max_length=4000)
+    note: StrictStr = Field(default="", max_length=500)
+    dataset: Optional[StrictStr] = Field(default=None, max_length=200)
+    answer_type: Optional[StrictStr] = Field(default=None, max_length=40)
+    engine: Optional[StrictStr] = Field(default=None, max_length=40)
+    definitions: Optional[StrictStr] = Field(default=None, max_length=80)
+    query: Optional[dict] = None

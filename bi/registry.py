@@ -83,14 +83,17 @@ class Registry:
         try:
             model_path = path.with_name(path.name + ".semantic.json")
             if model_path.exists():
-                model = SemanticModel.load(model_path, source.dialect)
+                spec = json.loads(model_path.read_text())
             else:
                 con = source.con
                 (count,) = con.execute(f'SELECT COUNT(*) FROM "{source.table}"').fetchone()
                 spec = autosemantic.infer(source.table, source.columns, path.stem.replace("_", " ").title(), count,
                                          source.span)
+            if "default_filters" not in spec:  # an explicit [] in the sidecar turns the default off
+                spec["default_filters"] = autosemantic.status_defaults(spec, lambda d: _distinct(source, spec, d))
+            if not model_path.exists():
                 model_path.write_text(json.dumps(spec, indent=2))
-                model = SemanticModel(spec, source.dialect)
+            model = SemanticModel(spec, source.dialect)
             digest = hashlib.sha256(str((identity or path).resolve()).encode()).hexdigest()[:16]
             engine = Engine("file_" + digest, model, source, self.log_path)
             return self.add(engine) if register else engine
@@ -168,3 +171,14 @@ def build_registry(settings: Settings) -> Registry:
     except Exception:
         reg.shutdown()
         raise
+
+
+def _distinct(source, spec: dict, dimension: str) -> list:
+    """Up to 50 distinct values of a draft model's dimension (a plain column of its base table)."""
+    dim = next(d for d in spec["dimensions"] if d["name"] == dimension)
+    table = spec["base_table"]
+    try:
+        rows = source.con.execute(f'SELECT DISTINCT {dim["sql"]} FROM {table} AS {spec["base_alias"]} LIMIT 50').fetchall()
+    except Exception:
+        return []
+    return [r[0] for r in rows if r[0] is not None]

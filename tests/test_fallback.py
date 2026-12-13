@@ -183,7 +183,13 @@ class FallbackTests(FallbackTestCase):
             with self.subTest(question=question):
                 self.llm.requests.clear()
                 res = self.ask(question)
-                self.assertEqual(self.calls(), ["semantic_query", "sql_draft"])  # governed reading first
+                # Governed reading first; model-written SQL is only offered, never run without the user's choice.
+                self.assertEqual(self.calls(), ["semantic_query"])
+                self.assertEqual(res["type"], "clarify")
+                self.assertEqual([o["clarification"] for o in res["options"]], [{"draft": True}])
+                self.llm.requests.clear()
+                res = self.ask(question, clarifications={"draft": True})
+                self.assertEqual(self.calls(), ["sql_draft"])
                 self.assertEqual((res["type"], res["verified"]), ("draft", False))
                 self.assertTrue(res["label"].startswith("Unverified"))
 
@@ -311,12 +317,44 @@ class FallbackTests(FallbackTestCase):
 class InterpreterTests(FallbackTestCase):
     """What a small local model is given: bounded output, and the period already worked out by the rules."""
 
+    def test_no_data_values_are_sent_to_the_model(self):
+        # NFR-02 / QC-14: questions and field names only. Customer, city and product names stay on this machine.
+        self.llm.semantic = {"metrics": ["sales"]}
+        self.engine.llm.interpret("wombat sales by customer", today=TODAY)
+        sent = json.dumps(self.llm.requests[-1]["messages"])
+        values = [v for d, vs in self.engine.dimension_values.items() if d in ("customer", "city", "product", "state")
+                  for v in vs[:200] if len(str(v)) > 4]
+        self.assertTrue(values)
+        self.assertEqual([v for v in values if str(v) in sent], [])
+
+    def test_a_measure_the_data_does_not_have_is_refused_not_swapped(self):
+        # QC-10: the model reads "satisfaction" as a governed measure it does have; the reading is refused.
+        self.llm.semantic = {"measure": "customer satisfaction", "metrics": ["profit"], "dimensions": ["region"]}
+        res = self.ask("How satisfied were wombat customers by region in 2021?")
+        self.assertNotIn(res.get("type"), ("result", "explain"), res)
+        self.assertIn("satisfaction", res.get("prompt", "") + res.get("error", ""))
+
+    def test_a_value_the_data_does_not_have_is_refused(self):
+        # QC-20: an invented filter value is named as unknown, not answered as "no data".
+        self.llm.semantic = {"metrics": ["sales"], "filters": [{"dimension": "region", "op": "in", "values": ["Atlantis"]}]}
+        res = self.ask("wombat sales for the Atlantis zxqv")
+        self.assertFalse(res.get("ok"), res)
+        self.assertIn("“Atlantis” isn't a region", res["error"])
+
+    def test_a_model_reading_is_named_in_the_answer(self):
+        self.llm.semantic = {"metrics": ["sales"], "dimensions": ["region"]}
+        res = self.ask("How did the wombats do on sales across regions?")
+        self.assertTrue(res["answer"].startswith("Read by the on-prem model as: "), res["answer"])
+
     def test_the_rules_period_is_given_to_the_model_and_kept(self):
         self.llm.semantic = {"metrics": ["sales"], "time_range": {"start": "2000-01-01", "end": "2000-02-01",
                                                                   "label": "a wrong guess"}}
         query, _ = self.engine.llm.interpret("wombat sales last quarter", today=TODAY)
-        self.assertEqual((query.time_range.start, query.time_range.end), ("2026-07-01", "2026-10-01"))
-        self.assertIn("Period: Last quarter = 2026-07-01 to 2026-10-01", self.llm.requests[0]["messages"][1]["content"])
+        # This sample data ends in 2021, so "last quarter" is the data's last quarter
+        self.assertEqual((query.time_range.start, query.time_range.end), ("2021-10-01", "2022-01-01"))
+        sent = self.llm.requests[0]["messages"][1]["content"]
+        self.assertIn("Period: Oct 2021 to Dec 2021, the latest in the data = 2021-10-01 to 2022-01-01", sent)
+        self.assertIn("The data covers 2018-01-03 to 2021-12-30.", sent)
         self.llm.semantic = {"metrics": ["sales"]}
         query, _ = self.engine.llm.interpret("wombat sales", today=TODAY)  # no period named: none invented
         self.assertIsNone(query.time_range)
@@ -333,7 +371,7 @@ class InterpreterTests(FallbackTestCase):
         for key in ("metrics", "dimensions", "filters"):
             self.assertIn("maxItems", props[key], key)
         self.assertIn("maxItems", props["filters"]["items"]["properties"]["values"])
-        self.assertEqual(set(schema["required"]), {"answerable", "reason", "metrics", "dimensions"})
+        self.assertEqual(set(schema["required"]), {"answerable", "reason", "measure", "metrics", "dimensions"})
 
     def test_a_reading_with_only_the_required_fields_is_accepted(self):
         self.llm.semantic = {"metrics": ["sales"], "dimensions": ["region"]}
@@ -357,8 +395,13 @@ class SwitchedOffTests(FallbackTestCase):
         super().setUp()
         self.saved = self.engine.llm.sql_fallback
         self.engine.llm.sql_fallback = self.interpreter(BI_SQL_FALLBACK="0").sql_fallback
+        # The engine rebuilds its interpreter from the environment when its value cache expires (VALUES_TTL), which
+        # can happen mid-test on a slow runner: keep the switch off in the environment too, so a rebuild keeps it.
+        self.env_off = patch.dict("os.environ", {"BI_SQL_FALLBACK": "0"})
+        self.env_off.start()
 
     def tearDown(self):
+        self.env_off.stop()
         self.engine.llm.sql_fallback = self.saved
 
     def test_on_by_default_and_off_with_zero(self):

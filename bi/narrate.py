@@ -92,7 +92,8 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
     # Single number
     if not q.dimensions and not q.time_grain:
         r = rows[0]
-        parts = [f"{model.metrics[x]['label']} {_verb(q)} {fmt(r[x], model.metrics[x]['format'])}" for x in q.metrics]
+        parts = [f"{model.metrics[x]['label']} {_agree(_verb(q), model.metrics[x]['label'])} "
+                 f"{fmt(r[x], model.metrics[x]['format'])}" for x in q.metrics]
         text = _join(parts) + f"{scope}{when}."
         if q.compare:
             prev_label = "the same period last year" if q.compare == "previous_year" else "the previous period"
@@ -119,10 +120,14 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
                 if not last:
                     return f"No valid {mlabel.lower()} values exist in the latest period ({latest})."
                 top = max(last, key=last.get)
+                span_label = q.time_range.label if q.time_range and q.time_range.label else "the whole period"
                 return _capital(
                     f"{q.time_grain.capitalize()}ly {mlabel.lower()} across {len(by_member)} "
                     f"{model.dimensions[dim].get('plural', dim)}{scope}{when}. In {latest}, {top} is highest at "
-                    f"{fmt(last[top], kind)}" + (f" and overall {mlabel.lower()} is {fmt(total, kind)}." if total is not None else ".")
+                    f"{fmt(last[top], kind)}."
+                    # The total covers the whole range, not the latest period: say which period it is for.
+                    + (f" Over {_mid(span_label)}, overall {mlabel.lower()} is {fmt(total, kind)}."
+                       if total is not None else "")
                 )
             return _capital(
                 f"{q.time_grain.capitalize()}ly {mlabel.lower()} across {len(by_member)} "
@@ -162,6 +167,13 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
     share = lambda r: (f" ({r[m] / total * 100:.0f}% of the total)"
                        if metric.get("additive") and total else "")
     label = lambda r: " / ".join(str(r[d]) for d in q.dimensions)
+    if len(ordered) == 1 and not q.compare:  # one group ("just Cloud"): say the number, not a one-row ranking
+        return _capital(f"{mlabel} {_agree(_verb(q), mlabel)} {fmt(top[m], kind)} for {label(top)}"
+                        f"{_scope(model, q, skip=[d for d in q.dimensions])}{when}.")
+    # Groups with none (Bench / internal earns no revenue) are named apart, not ranked as "the bottom"
+    zero = [r for r in ordered if r[m] == 0] if metric.get("additive") and q.order_dir != "asc" else []
+    if zero and len(ordered) - len(zero) >= 1:
+        ordered = [r for r in ordered if r[m] != 0]
     lead_word = "is lowest" if q.order_dir == "asc" else "leads"
     amount = (f"a {mlabel.lower()} of {fmt(top[m], kind)}" if _is_count(metric) and not mlabel.endswith("s")
               else f"{fmt(top[m], kind)} {mlabel.lower()}")  # "a headcount of 3", not "3 headcount"
@@ -173,6 +185,8 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
             tail = ordered[-1]
             text += f", and {label(tail)} is at the {'top' if q.order_dir == 'asc' else 'bottom'} with {fmt(tail[m], kind)}"
         text += "."
+    if zero and not q.limit:
+        text += f" {_join([label(r) for r in zero])} had none."
     if q.compare:
         movers = [r for r in ordered if r.get(f"{m}__change") is not None]
         if movers:
@@ -187,7 +201,7 @@ def answer(model: SemanticModel, q: SemanticQuery, result: dict) -> str:
         text += _overall(model, q, rows, totals)
     elif total is not None and len(q.dimensions) == 1 and not q.limit:
         if metric.get("additive"):
-            text += f" Across the {len(ordered)} displayed {plural}, the total is {fmt(total, kind)}."
+            text += f" Across the {len(ordered) + len(zero)} displayed {plural}, the total is {fmt(total, kind)}."
         else:
             text += f" Across the {len(ordered)} displayed {plural}, overall {mlabel.lower()} is {fmt(total, kind)}."
     elif q.limit and total is not None and metric.get("additive"):
@@ -299,9 +313,20 @@ def _verb(q: SemanticQuery) -> str:
     return "was" if q.time_range else "is"
 
 
+def _agree(verb: str, label: str) -> str:
+    """ "Leave days were", "Revenue was": the verb follows the measure's own label."""
+    plural = label.lower().endswith(("days", "hours", "bookings", "employees", "people", "records", "orders", "sales"))
+    return {"was": "were", "is": "are"}.get(verb, verb) if plural and not label.lower().startswith("number of") else verb
+
+
 def _when(q: SemanticQuery) -> str:
     label = q.time_range.label
-    if label[:1].isdigit() or label.startswith(("Q", "January", "February", "March", "April", "May", "June", "July",
+    if " to " in label and not label.startswith(("Last", "This", "Next", "Year to", "Quarter to", "Month to")):
+        return f"from {label}"  # "from Aug 2026 to Oct 2026"
+    if label.startswith(("Week of", "Next")):
+        return label[:1].lower() + label[1:] if label.startswith("Next") else f"in the {label[:1].lower() + label[1:]}"
+    if label[:1].isdigit() or label.startswith(("Q", "H1 ", "H2 ", "FY", "Jan ", "Feb ", "Mar ", "Apr ", "Jun ", "Jul ",
+                                                 "Aug ", "Sep ", "Oct ", "Nov ", "Dec ", "January", "February", "March", "April", "May", "June", "July",
                                                  "August", "September", "October", "November", "December")):
         return f"in {label}"
     if label.startswith(("Since", "Last", "This", "Today", "Yesterday", "Year to", "Quarter to", "Month to")):
@@ -314,11 +339,13 @@ def _when(q: SemanticQuery) -> str:
 FLAG_WORDS = {"yes", "no", "y", "n", "true", "false", "-", "n/a", "na", "none", "0", "1"}
 
 
-def _scope(model: SemanticModel, q: SemanticQuery) -> str:
+def _scope(model: SemanticModel, q: SemanticQuery, skip: list | None = None) -> str:
     if not q.filters:
         return ""
     parts = []
     for f in q.filters:
+        if skip and f.dimension in skip and f.op == "in":
+            continue  # already named as the group
         vals = " and ".join(map(str, f.values))
         if all(str(v).strip().lower() in FLAG_WORDS for v in f.values):  # "for No" says nothing: name the column
             vals = f"{model.dimensions[f.dimension]['label']} = {vals}" if f.dimension in model.dimensions else vals
@@ -336,6 +363,14 @@ def _current_bucket(q: SemanticQuery):
 
 def _join(parts: list) -> str:
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _mid(label: str) -> str:
+    """A period label inside a sentence: "Last 12 months" -> "the last 12 months", "Q3 2026" unchanged."""
+    first = label.split(" ", 1)[0]
+    if first in ("Last", "This", "Next", "Year", "Month", "Quarter", "Same"):
+        return "the " + label[:1].lower() + label[1:] if first in ("Last", "Next") else label[:1].lower() + label[1:]
+    return label
 
 
 def _capital(s: str) -> str:

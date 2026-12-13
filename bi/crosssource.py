@@ -266,6 +266,10 @@ def _definitions(link: Link, engines: dict) -> dict:
 def _governance_notes(link: Link, engines: dict) -> list:
     notes = []
     for e in engines.values():
+        for d in e.model.spec.get("default_filters") or []:
+            if d.get("dimension") in e.model.dimensions:
+                notes.append(f"{e.model.label}: counting {', '.join(map(str, d['values']))} only "
+                             f"({e.model.dimensions[d['dimension']]['label']}).")
         if e.base_model.status == "draft":
             notes.append(f"{e.model.label} has draft definitions: review them before business use.")
         elif e.base_model.review_pending:
@@ -288,6 +292,7 @@ def _side_query(plan: Plan, side: str, metrics: list, tr: TimeRange | None, filt
     name = link.sides[side]["name"]
     q = SemanticQuery(metrics=list(metrics), dimensions=[key, name], filters=copy.deepcopy(filters), time_range=tr,
                       limit=MAX_LIMIT)
+    engine.apply_defaults(q)  # approved leave only, as on its own; said in the answer's notes
     check = copy.deepcopy(q)
     check.dimensions = [d for d in check.dimensions if d in engine.model.dimensions]
     blocked = engine._needs_review(check)
@@ -325,6 +330,22 @@ def _named(tr: TimeRange) -> TimeRange:
     if start.day == 1 and _add_months(start, 1).isoformat() == tr.end:
         return TimeRange(tr.start, tr.end, f"{start:%B %Y}")
     return tr
+
+
+def _coverage_notes(engines: dict, sides: dict, order: tuple) -> list:
+    """One source's data stops inside the period while the other's runs to its end (timesheets to 11 December,
+    leave booked to the 31st): say so, since the two figures then cover different days."""
+    notes = []
+    for s in order:
+        cov = getattr(engines[s].rules, "coverage", None)
+        tr = sides[s]["tr"]
+        if not cov or not cov[1]:
+            continue
+        last = dt.date.fromisoformat(str(cov[1])[:10])
+        if last + dt.timedelta(days=1) < dt.date.fromisoformat(tr.end) and last >= dt.date.fromisoformat(tr.start):
+            notes.append(f"{engines[s].model.label} has data only to {last.day} {last:%b %Y}, so its figures cover "
+                         f"part of {tr.label}; the other source's cover all of it.")
+    return notes
 
 
 def _open_notes(engine, tr, today) -> list:
@@ -400,11 +421,13 @@ def _people(plan: Plan, reads: dict, today: dt.date, steps: list) -> dict:
                 f"{phrase(b)}" + (f": {names}." if rows else "."))
     elif not rows:
         text = f"None of the {len(matched_a):,} {people} with {phrase(a)} had {phrase(b)}."
-    elif len(rows) == len(matched_a):
+    elif len(rows) == len(keys_a):
         text = (f"{'The one person' if len(rows) == 1 else f'All {len(rows):,} people'} with {phrase(a)} had "
                 f"{phrase(b)}: {names}.")
     else:
-        text = f"{len(rows):,} of the {len(matched_a):,} {people} with {phrase(a)} had {phrase(b)}: {names}."
+        # Counted against everyone with the first condition, not only those the other source has figures for
+        everyone = "person" if len(keys_a) == 1 else "people"
+        text = f"{len(rows):,} of the {len(keys_a):,} {everyone} with {phrase(a)} had {phrase(b)}: {names}."
 
     notes = [f"{c['label'][:1].upper()}{c['label'][1:]}: the demo definition in semantic/links.json."
              for c in (sides[a]["cond"], sides[b]["cond"]) if c and c["op"] in ("<", "<=")]
@@ -419,6 +442,7 @@ def _people(plan: Plan, reads: dict, today: dt.date, steps: list) -> dict:
                          f"{link.spec['key'].get('label', 'key').lower()} and are left out.")
     if renamed:
         notes.append("Same person, different names in the two sources: " + "; ".join(renamed) + ".")
+    notes += _coverage_notes(engines, sides, (a, b))
     for s in (a, b):
         notes += _open_notes(engines[s], sides[s]["tr"], today)
     return {"ok": True, "type": "linked", "shape": "people", "answer": text, "columns": columns, "rows": rows,
