@@ -222,11 +222,15 @@ class LocalInterpreter:
     def available(self) -> bool:
         return bool(self.url and self.model_name)
 
+    def _covers(self) -> str:
+        """So relative dates aren't counted from today when the data stopped years ago."""
+        return f"The data covers {self.coverage[0]} to {self.coverage[1]}.\n" if self.coverage else ""
+
     def interpret(self, question: str, context: SemanticQuery | None = None,
                   today: dt.date | None = None) -> tuple:
         """Return (SemanticQuery | None, message). None means 'not answerable'."""
         today = today or dt.date.today()
-        user = f"Today: {today.isoformat()}\n"
+        user = f"Today: {today.isoformat()}\n" + self._covers()
         period, _ = parse_time(question.lower(), today, self.coverage)
         if period is not None:  # dates are the rules' strength: work them out here rather than ask the model
             user += f"Period: {period.label} = {period.start} to {period.end}\n"
@@ -282,7 +286,7 @@ class LocalInterpreter:
                                                    "answerable": {"type": "boolean"}, "sql": {"type": "string"},
                                                    "note": {"type": "string", "maxLength": 300}},
                   "required": ["measure", "answerable", "sql", "note"]}
-        user = f"Today: {today.isoformat()}\n"
+        user = f"Today: {today.isoformat()}\n" + self._covers()
         period, _ = parse_time(question.lower(), today, self.coverage)
         if period is not None:
             user += f"Period: {period.label} = {period.start} (inclusive) to {period.end} (exclusive)\n"

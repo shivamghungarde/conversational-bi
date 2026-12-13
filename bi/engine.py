@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import explain, health, narrate, sqlguard
 from .llm import LocalInterpreter
-from .parser import RuleParser, default_trend_range, _add_months, _month_start, _quarter_start
+from .parser import RuleParser, data_anchor, default_trend_range, _add_months, _month_start, _quarter_start
 from .semantic import Filter, QueryError, SemanticModel, SemanticQuery, TimeRange, run
 
 CONFIDENT = 0.5
@@ -399,7 +399,7 @@ class Engine:
             q = SemanticQuery.from_dict(q)
         if q.explain:
             if not q.time_range:
-                q.time_range = _last_month(today)
+                q.time_range = _last_month(data_anchor(today, self.rules.coverage))
             return self.explain(q, None, today, started)
         if q.time_grain and not q.time_range:
             q.time_range = default_trend_range(q.time_grain, today, self.rules.coverage)
@@ -540,7 +540,7 @@ class Engine:
     def _clarify(self, question: str, amb: dict, today: dt.date, started: float) -> dict:
         kind = amb["kind"]
         tomorrow = (today + dt.timedelta(days=1)).isoformat()
-        draft = self._draft_option()
+        draft = self._draft_option(question)
         if kind == "constraint":
             words = (amb["term"] or "").split()
             quoted = ", ".join(f"‘{w}’" for w in words[:6]) + (" and more" if len(words) > 6 else "")
@@ -652,9 +652,12 @@ class Engine:
         """A vague word with several governed meanings ("performance"): ask which one, even if nothing else matched."""
         return any(a["kind"] == "metric" and a.get("term") for a in interp.ambiguities)
 
-    def _draft_option(self) -> list:
+    def _asks_why(self, question: str) -> bool:
+        return self.rules.parse(question).query.explain
+
+    def _draft_option(self, question: str = "") -> list:
         """The explicit opt-in to a drafted query, offered only when BI_SQL_FALLBACK=1 and a local model is set."""
-        if not (self.llm.available and self.llm.sql_fallback):
+        if not (self.llm.available and self.llm.sql_fallback) or (question and self._asks_why(question)):
             return []
         return [{"label": "Something else: let the on-prem model try",
                  "hint": "It writes a read-only query from the tables; the answer is marked unverified",
@@ -663,7 +666,7 @@ class Engine:
     def _not_covered(self, question: str, message: str, started: float, steps: list) -> dict:
         """The governed definitions can't answer and the model couldn't read it either (none configured, or it
         failed): refuse, offering the draft as a choice where drafting is switched on."""
-        draft = self._draft_option()
+        draft = self._draft_option(question)
         if not draft:
             return self._unanswerable(question, message, started, steps)
         out = {"ok": True, "type": "clarify", "question": question, "ambiguity": "unsupported",
@@ -677,6 +680,13 @@ class Engine:
         """The semantic model can't answer: let the on-prem model draft one guarded, read-only SELECT."""
         if not (self.llm.available and self.llm.sql_fallback):
             return self._unanswerable(question, message, started, steps)
+        if self._asks_why(question):  # one query can show a number, not why it changed: that is the driver analysis
+            _step(steps, "Kept it off model-written SQL", "A single query can't say why something changed")
+            example = self.model.metrics[self.model.featured_metrics[0]]["label"].lower()
+            period = self._example_period(today)
+            return self._unanswerable(question, f"I can explain a change when the question names a measure and a "
+                                                f"period, for example “Why did {example} change in {period}?”",
+                                      started, steps)
         allowed = self.tables()
         schema_text = self._schema_for_llm(allowed)
         try:
@@ -734,8 +744,12 @@ class Engine:
                     and any(r[c] is not None for r in rows) else "text", "format": "raw"}
                    for c in result["columns"]]
         period = self._draft_period(checked, today)
-        answer = (f"The governed definitions don't cover this, so the on-prem model wrote a query. "
-                  f"It returned {_plural(len(rows), 'row')}. Check it before relying on it.")
+        found = f"It returned {_plural(len(rows), 'row')}. Check it before relying on it."
+        if all(v is None for r in rows for v in r.values()):  # no rows, or a total over nothing
+            cover = self.rules.coverage
+            found = ("It found no data, so there is no figure to show."
+                     + (f" This source has data from {cover[0]} to {cover[1]}." if cover else ""))
+        answer = f"The governed definitions don't cover this, so the on-prem model wrote a query. {found}"
         out = {
             "ok": True, "type": "draft", "verified": False, "label": DRAFT_LABEL, "question": question,
             "answer": answer, "note": note, "columns": columns, "rows": rows, "truncated": result["truncated"],
@@ -752,6 +766,10 @@ class Engine:
         }
         self._log(out)
         return out
+
+    def _example_period(self, today: dt.date) -> str:
+        end = data_anchor(today, self.rules.coverage) - dt.timedelta(days=1)
+        return f"Q{(end.month - 1) // 3 + 1} {end.year}"
 
     def _run_draft(self, sql: str, allowed: set) -> tuple:
         checked = sqlguard.check(sql, allowed)

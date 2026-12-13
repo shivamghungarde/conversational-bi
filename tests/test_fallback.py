@@ -315,8 +315,11 @@ class InterpreterTests(FallbackTestCase):
         self.llm.semantic = {"metrics": ["sales"], "time_range": {"start": "2000-01-01", "end": "2000-02-01",
                                                                   "label": "a wrong guess"}}
         query, _ = self.engine.llm.interpret("wombat sales last quarter", today=TODAY)
-        self.assertEqual((query.time_range.start, query.time_range.end), ("2026-07-01", "2026-10-01"))
-        self.assertIn("Period: Last quarter = 2026-07-01 to 2026-10-01", self.llm.requests[0]["messages"][1]["content"])
+        # This sample data ends in 2021, so "last quarter" is the data's last quarter
+        self.assertEqual((query.time_range.start, query.time_range.end), ("2021-10-01", "2022-01-01"))
+        sent = self.llm.requests[0]["messages"][1]["content"]
+        self.assertIn("Period: Oct 2021 to Dec 2021, the latest in the data = 2021-10-01 to 2022-01-01", sent)
+        self.assertIn("The data covers 2018-01-03 to 2021-12-30.", sent)
         self.llm.semantic = {"metrics": ["sales"]}
         query, _ = self.engine.llm.interpret("wombat sales", today=TODAY)  # no period named: none invented
         self.assertIsNone(query.time_range)

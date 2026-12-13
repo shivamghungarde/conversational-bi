@@ -70,10 +70,36 @@ def _quarter_start(d: dt.date) -> dt.date:
     return dt.date(d.year, 3 * ((d.month - 1) // 3) + 1, 1)
 
 
+VAGUE_COUNTS = {"few": 3, "a few": 3, "several": 3, "couple": 2, "couple of": 2, "a couple of": 2}
+VAGUE_COUNT = re.compile(r"\b(?:few|several|couple)\b")
+LOOKS_BACK = re.compile(r"^(?:in\s+|over\s+)?(?:the\s+)?(?:last|past|previous|prior|trailing)\b")
+
+
 def _num(token: str) -> int | None:
     if token.isdigit():
         return int(token)
-    return NUMBER_WORDS.get(token)
+    return NUMBER_WORDS.get(token, VAGUE_COUNTS.get(token))
+
+
+def data_anchor(today: dt.date, coverage: tuple | None) -> dt.date:
+    """Where "now" is for data that stopped before today: the day after it ends, or the next month's first day when it
+    ends in the last days of a month (so that month counts as complete)."""
+    if not coverage or not coverage[1]:
+        return today
+    end = dt.date.fromisoformat(str(coverage[1])[:10])
+    if end >= today:
+        return today
+    month_end = _add_months(end.replace(day=1), 1)
+    return min(today, month_end if (month_end - end).days <= 3 else end + dt.timedelta(days=1))
+
+
+def _months_label(tr: TimeRange) -> str:
+    first, last = dt.date.fromisoformat(tr.start), dt.date.fromisoformat(tr.end) - dt.timedelta(days=1)
+    if first.day == 1 and (last + dt.timedelta(days=1)).day == 1:
+        if (first.year, first.month) == (last.year, last.month):
+            return f"{first:%B %Y}"
+        return f"{first:%b %Y} to {last:%b %Y}"
+    return f"{first.day} {first:%b %Y} to {last.day} {last:%b %Y}"
 
 
 def parse_time(text: str, today: dt.date, coverage: tuple | None = None) -> tuple:
@@ -81,10 +107,20 @@ def parse_time(text: str, today: dt.date, coverage: tuple | None = None) -> tupl
 
     `coverage` is the (first, last) date in the data. A month or quarter named without a year is the latest one that
     has started, unless only another year's is in the data: a leave plan for next spring reads "January" as next
-    January."""
+    January. "Last 3 months" counts back from today, unless that period starts after the data ends: then it counts
+    back from the end of the data and the label says which months those are."""
+    found, span = _parse_time(text, today, coverage)
+    if found and LOOKS_BACK.search(span) and coverage and coverage[1] and found.start > str(coverage[1])[:10]:
+        anchor = data_anchor(today, coverage)
+        found, span = _parse_time(text, anchor, coverage)
+        found = TimeRange(found.start, found.end, f"{_months_label(found)}, the latest in the data")
+    return found, span
+
+
+def _parse_time(text: str, today: dt.date, coverage: tuple | None) -> tuple:
     tomorrow = today + dt.timedelta(days=1)
     t = text
-    num = r"(\d+|" + "|".join(NUMBER_WORDS) + r")"
+    num = r"(\d+|" + "|".join(list(NUMBER_WORDS) + sorted(VAGUE_COUNTS, key=len, reverse=True)) + r")"
     month = "(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + ")"
     year_of = lambda start_of, length: _year_in_data(start_of, length, today, coverage)
     patterns = [
@@ -214,7 +250,9 @@ def _year_in_data(start_of, months: int, today: dt.date, coverage: tuple | None)
     in_data = lambda y: start_of(y) <= hi and _add_months(start_of(y), months) > lo
     if in_data(latest):
         return latest
-    return next((y for y in (latest + 1, latest - 1, latest + 2) if in_data(y)), latest)
+    # Nearby years first, then the data's own years, newest first (a dataset that ended years ago)
+    return next((y for y in (latest + 1, latest - 1, latest + 2, *range(hi.year, lo.year - 1, -1)) if in_data(y)),
+                latest)
 
 
 def _latest_year_for_quarter(q: int, today: dt.date) -> int:
@@ -226,6 +264,11 @@ def _latest_year_for_month(month: int, today: dt.date) -> int:
 
 
 def default_trend_range(grain: str, today: dt.date, coverage: tuple | None = None) -> TimeRange:
+    if data_anchor(today, coverage) != today:
+        usual = default_trend_range(grain, today)
+        if usual.start > str(coverage[1])[:10]:  # the data stopped before the usual window starts
+            latest = default_trend_range(grain, data_anchor(today, coverage) - dt.timedelta(days=1))
+            return TimeRange(latest.start, latest.end, f"{_months_label(latest)}, the latest in the data")
     tomorrow = (today + dt.timedelta(days=1)).isoformat()
     if coverage and coverage[1] and str(coverage[1])[:10] > today.isoformat():
         # Planned data (leave, bookings) runs past today: a trend shows it all, not just the past.
@@ -339,6 +382,13 @@ class RuleParser:
 
         # 2. time range
         time_range, span = parse_time(text, today, self.coverage)
+        # "The last few months" after a question about 2019 means the end of 2019: it refers to what is on screen.
+        shown = context.time_range if context is not None else None
+        if span and VAGUE_COUNT.search(span) and shown and shown.end < today.isoformat():
+            time_range, span = parse_time(text, dt.date.fromisoformat(shown.end), self.coverage)
+            time_range = TimeRange(time_range.start, time_range.end, _months_label(time_range))
+            notes.append(f"Read “{span.strip()}” as {time_range.label}: counted back from the end of the period in "
+                         "your previous question.")
         all_time = False
         if span:
             consume(span)
